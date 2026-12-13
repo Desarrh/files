@@ -271,9 +271,9 @@ fn page(titre: &str, dedans: &str) -> Vec<u8> {
     format!(
         r#"<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>{t}</title>
 <style>body{{margin:0;background:#F4F1EA;color:#222;font:17px system-ui,sans-serif}}main{{max-width:560px;margin:0 auto;padding:20px}}h1{{font-size:22px;margin:8px 0 4px}}p{{color:#555;margin:0 0 16px}}
-ul{{list-style:none;padding:0;margin:0}}li{{display:flex;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #ddd}}li span{{flex:1;word-break:break-all}}small{{color:#666}}
+ul{{list-style:none;padding:0;margin:0}}li{{display:flex;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #ddd}}li span{{flex:1;min-width:0;overflow-wrap:anywhere}}small{{color:#666}}
 a.b,button,label.b{{display:inline-block;background:#2E5E9E;color:#fff;border:0;border-radius:10px;padding:12px 18px;text-decoration:none;font:inherit;cursor:pointer}}input[type=file]{{display:none}}
-.e{{color:#A83434}}.ok{{color:#2E7D32}}progress{{width:100%;height:10px}}@media(prefers-color-scheme:dark){{body{{background:#101820;color:#E7ECF4}}p,small{{color:#9FB0C8}}li{{border-color:#2A3A50}}}}</style></head>
+.e{{color:#A83434}}.ok{{color:#2E7D32}}progress{{flex:0 0 38%;height:10px}}@media(prefers-color-scheme:dark){{body{{background:#101820;color:#E7ECF4}}p,small{{color:#9FB0C8}}li{{border-color:#2A3A50}}}}</style></head>
 <body><main>{dedans}</main></body></html>"#,
         t = esc(titre),
         lang = socle::i18n::current()
@@ -584,6 +584,27 @@ mod tests {
         assert_eq!(http(&srv.url, "POST", &format!("{base}r?n=x.txt"), b"x").0, 404, "pas de réception en mode envoi");
         drop(srv);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Page d'envoi pendant un transfert : la barre de progression ne doit pas écraser le nom du
+    /// fichier (avec `progress{width:100%}` dans une ligne flex, le nom tombait à une lettre par
+    /// ligne jusqu'à « reçu »). Rendu vérifié dans un navigateur à 390 px : nom sur 205 px.
+    #[test]
+    fn telephone_nom_lisible_pendant_l_envoi() {
+        let d = dossier("page");
+        let srv = demarrer(Mode::Reception(d.clone()), Ipv4Addr::LOCALHOST, None).unwrap();
+        let (c, _, page) = http(&srv.url, "GET", &chemin_de(&srv.url), b"");
+        assert_eq!(c, 200);
+        let page = String::from_utf8_lossy(&page);
+        let regle = |sel: &str| page.split(&format!("{sel}{{")).nth(1).and_then(|r| r.split('}').next()).unwrap_or_default().to_string();
+        let barre = regle("progress");
+        assert!(barre.contains("flex:0 0") && !barre.contains("width:100%"), "barre à part fixe, sans rétrécir : {barre}");
+        let nom = regle("li span");
+        assert!(nom.contains("min-width:0") && !nom.contains("break-all"), "nom : {nom}");
+        // le script met bien le nom puis la barre dans la même ligne
+        assert!(page.contains("s.textContent=x.name;li.append(s,p)"));
+        drop(srv);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
