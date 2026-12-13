@@ -2350,6 +2350,86 @@ fn capture_media() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Captures pour la vidéo de Copper : états d'interaction (palette, téléphone, lien, coffre, apparence).
+/// Mêmes variables que `capture_media`.
+#[test]
+#[ignore]
+fn capture_media2() {
+    use crate::partage_ui::{ShareWin, Step};
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    let root = PathBuf::from(std::env::var("CAPTURE_ROOT").unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("Documents");
+    let w = |rel: &str, n: usize, mins: u64| {
+        let p = dir.join(rel.replace('/', "\\"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![7u8; n]).unwrap();
+        set_age(&p, mins);
+    };
+    w("Budget 2026.xlsx", 48_000, 60 * 3);
+    w("Q3 report.docx", 210_000, 60 * 26);
+    w("Meeting notes.pdf", 380_000, 60 * 50);
+    w("Resume - Alex.docx", 64_000, 60 * 24 * 12);
+    w("Invoice 0412.pdf", 120_000, 60 * 24 * 3);
+    w("Holiday plan.md", 900, 60 * 24 * 5);
+    w("Contracts/Lease agreement.pdf", 900_000, 2);
+    w("Contracts/Old lease.pdf", 900_000, 60 * 24 * 400);
+    w("Taxes/2025 return.pdf", 700_000, 60 * 24 * 90);
+    w("Taxes/2024 return.pdf", 700_000, 60 * 24 * 460);
+    for d in ["Desktop", "Downloads", "Photos", "Music", "Videos"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let quick: Vec<_> = ["Desktop", "Documents", "Downloads", "Photos", "Music", "Videos"].iter().map(|n| crate::places::QuickItem { name: (*n).into(), path: root.join(n) }).collect();
+    let fond = socle::theme::fond::Fond {
+        source: socle::theme::fond::Source::Image { chemin: PathBuf::from(r"C:\Dev\suite\demo\fond.jpg") },
+        flou: 0.12,
+        voile: 0.08,
+        verre: 0.4,
+        ..Default::default()
+    };
+    let mk = || {
+        let mut apparence = socle::theme::Apparence::default();
+        apparence.fond = Some(fond.clone());
+        apparence.accent = socle::theme::ModeAccent::Appli;
+        apparence.taille_texte = 1.0;
+        crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, sort: crate::app::Sort::Modified, quick_custom: Some(quick.clone()), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
+    };
+    let cible = dir.join("Q3 report.docx");
+    for name in ["docs", "pal-phone", "phone", "pal-link", "share-form", "share-link", "vault", "appearance", "pal-empty"] {
+        let c = cible.clone();
+        static IMAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let coffre = dir.join("Private.vault");
+        capture_png(&outdir.join(format!("m-{name}.png")), mk(), 1600, 1000, move |app, n| {
+            IMAGES.store(n, std::sync::atomic::Ordering::Relaxed);
+            if n == 6 {
+                app.actions.push(crate::app::Action::SelectOnly(c.clone()));
+            }
+            if n == 10 {
+                match name {
+                    "pal-phone" => app.palette.open_with("phone"),
+                    "pal-link" => app.palette.open_with("link"),
+                    "pal-empty" => app.palette.open_with(""),
+                    "phone" => app.telephone_ouvrir(crate::telephone::Mode::Envoi(vec![c.clone()])),
+                    "share-form" | "share-link" => {
+                        app.share.win = Some(ShareWin::New {
+                            paths: vec![c.clone()],
+                            name: "Q3 report.docx".into(),
+                            hours: 24,
+                            password: String::new(),
+                            step: if name == "share-form" { Step::Form } else { Step::Link("https://amber-quiet-river-lantern.trycloudflare.com/t/7c1e9a40b2d84f6e".into()) },
+                        })
+                    }
+                    "vault" => app.coffre_montrer(Some(coffre.clone())),
+                    "appearance" => app.apparence_ouverte = true,
+                    _ => {}
+                }
+            }
+        }, |app| app.hab.avec_image() && app.tab().view.len() >= 8 && IMAGES.load(std::sync::atomic::Ordering::Relaxed) >= 45);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Renommage Explorateur → Files : commandes reconnues comme les nôtres, valeurs « Exécuter » repointées.
 #[test]
 fn renommage_inscriptions() {
