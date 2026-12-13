@@ -2468,3 +2468,610 @@ fn migration_vers_files() {
     assert!(roaming.join("Explorateur.migre").is_dir() && local.join("Explorateur.migre").is_dir());
     assert!(!roaming.join("Explorateur").exists() && !local.join("Explorateur").exists());
 }
+
+// ---------- Séquences pour la bande-annonce (contrat C:\Dev\copper-media\raw3\CONTRAT.md) ----------
+
+/// Déroulé d'une séquence : l'heure de l'image, les textes peints à l'image d'avant (pour viser
+/// un bouton par son libellé) et les entrées egui injectées (jamais d'entrée au niveau du système).
+pub struct Seq {
+    /// Millisecondes depuis le début de la séquence (horloge réelle, celle de l'app).
+    pub t: u64,
+    ppp: f32,
+    textes: Vec<(String, egui::Rect)>,
+    entrees: Vec<egui::Event>,
+    relacher: Option<egui::Pos2>,
+    faits: std::collections::HashMap<&'static str, u64>,
+    journal: Vec<serde_json::Value>,
+    /// Fichiers glissés au-dessus de la fenêtre (tant que la liste n'est pas vide), puis déposés.
+    glisses: Vec<PathBuf>,
+    deposes: Vec<PathBuf>,
+    /// Tirage en cours (curseur de réglage) : début, de, à, durée en ms.
+    tirage: Option<(u64, egui::Pos2, egui::Pos2, u64)>,
+}
+
+#[derive(Debug)]
+struct Depose(PathBuf);
+impl egui::DroppedFile for Depose {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+impl Seq {
+    /// Vrai une seule fois, à la première image où `quand` est atteint.
+    pub fn une_fois(&mut self, nom: &'static str, quand: Option<u64>) -> bool {
+        if self.faits.contains_key(nom) || !quand.is_some_and(|q| self.t >= q) {
+            return false;
+        }
+        self.faits.insert(nom, self.t);
+        true
+    }
+    /// `delai` ms après l'étape `nom` (rien tant qu'elle n'a pas eu lieu).
+    pub fn apres(&self, nom: &str, delai: u64) -> Option<u64> {
+        self.faits.get(nom).map(|t| t + delai)
+    }
+    /// Rectangles (en points) des textes exactement égaux à `libelle`, de gauche à droite.
+    pub fn textes(&self, libelle: &str) -> Vec<egui::Rect> {
+        let mut v: Vec<egui::Rect> = self.textes.iter().filter(|(t, _)| t == libelle).map(|(_, r)| *r).collect();
+        v.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        v
+    }
+    pub fn centre(&self, libelle: &str) -> egui::Pos2 {
+        // libellé exact d'abord (le plus à gauche), sinon un texte qui le contient
+        let v = self.textes(libelle);
+        let r = v.first().or_else(|| self.textes.iter().find(|(t, _)| t.contains(libelle)).map(|(_, r)| r));
+        r.unwrap_or_else(|| panic!("texte absent : {libelle:?} parmi {:?}", self.textes.iter().map(|t| &t.0).collect::<Vec<_>>())).center()
+    }
+    fn px(&self, p: egui::Pos2) -> [i32; 2] {
+        [(p.x * self.ppp).round() as i32, (p.y * self.ppp).round() as i32]
+    }
+    pub fn survol(&mut self, p: egui::Pos2) {
+        self.entrees.push(egui::Event::PointerMoved(p));
+        self.journal.push(serde_json::json!({"t": self.t, "type": "move", "to": self.px(p)}));
+    }
+    /// Appui à cette image, relâchement à la suivante.
+    pub fn clic(&mut self, p: egui::Pos2, quoi: &str) {
+        self.entrees.push(egui::Event::PointerMoved(p));
+        self.entrees.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        self.relacher = Some(p);
+        self.journal.push(serde_json::json!({"t": self.t, "type": "click", "at": self.px(p), "what": quoi}));
+    }
+    /// Un fichier venu d'une autre appli est glissé au-dessus de la fenêtre (ce que le système
+    /// de fenêtres signale à egui : `hovered_files`).
+    pub fn glisser(&mut self, p: egui::Pos2, chemin: &Path) {
+        self.glisses = vec![chemin.to_path_buf()];
+        self.entrees.push(egui::Event::PointerGone);
+        self.journal.push(serde_json::json!({"t": self.t, "type": "drag", "to": self.px(p), "what": format!("{} dragged over the window", chemin.file_name().unwrap().to_string_lossy())}));
+    }
+    /// Le fichier glissé est lâché (`dropped_files`).
+    pub fn deposer(&mut self, p: egui::Pos2) {
+        self.deposes = std::mem::take(&mut self.glisses);
+        self.journal.push(serde_json::json!({"t": self.t, "type": "drop", "at": self.px(p), "what": "file dropped on the window"}));
+    }
+    /// Bouton enfoncé en `de`, pointeur tiré jusqu'à `a` en `duree` ms (une position par image), relâché.
+    pub fn tirer(&mut self, de: egui::Pos2, a: egui::Pos2, duree: u64, quoi: &str) {
+        self.entrees.push(egui::Event::PointerMoved(de));
+        self.entrees.push(egui::Event::PointerButton { pos: de, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        self.tirage = Some((self.t, de, a, duree));
+        self.journal.push(serde_json::json!({"t": self.t, "type": "drag", "from": self.px(de), "to": self.px(a), "dur": duree, "what": quoi}));
+    }
+    fn suite_du_tirage(&mut self) {
+        let Some((t0, de, a, duree)) = self.tirage else { return };
+        let k = ((self.t.saturating_sub(t0)) as f32 / duree as f32).min(1.0);
+        let k2 = k * k * (3.0 - 2.0 * k);
+        let p = de + (a - de) * k2;
+        self.entrees.push(egui::Event::PointerMoved(p));
+        if k >= 1.0 {
+            self.entrees.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+            self.tirage = None;
+        }
+    }
+    /// Le pointeur quitte la fenêtre (plus de survol).
+    pub fn sortir(&mut self) {
+        self.entrees.push(egui::Event::PointerGone);
+    }
+    pub fn touche(&mut self, key: egui::Key, modifiers: egui::Modifiers, libelle: &str) {
+        for pressed in [true, false] {
+            self.entrees.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        self.journal.push(serde_json::json!({"t": self.t, "type": "key", "label": libelle}));
+    }
+    pub fn lettre(&mut self, c: char) {
+        self.entrees.push(egui::Event::Text(c.to_string()));
+        self.journal.push(serde_json::json!({"t": self.t, "type": "text", "char": c.to_string()}));
+    }
+    /// Tape `texte`, une lettre toutes les `pas` ms à partir de `debut` (à appeler à chaque image).
+    pub fn taper(&mut self, nom: &'static str, debut: Option<u64>, pas: u64, texte: &str) -> bool {
+        let Some(d) = debut else { return false };
+        let n = *self.faits.get(nom).unwrap_or(&0) as usize;
+        let total = texte.chars().count();
+        if n < total && self.t >= d + n as u64 * pas {
+            self.lettre(texte.chars().nth(n).unwrap());
+            self.faits.insert(nom, n as u64 + 1);
+        }
+        n >= total
+    }
+}
+
+fn textes_peints(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+    match s {
+        egui::Shape::Vec(v) => v.iter().for_each(|s| textes_peints(s, out)),
+        egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+        _ => {}
+    }
+}
+
+/// Séquence d'images de l'app (rendu sans fenêtre, comme `capture_png`) dans `dossier` :
+/// `NNNN.png` (les images identiques à la précédente sont sautées) et `meta.json` (`end` : fin de la séquence, la dernière image tient jusque-là).
+/// `pret` : l'app est chargée (la séquence commence alors, t = 0) ; `etape` : appelée avant chaque
+/// image, rend `true` quand la séquence est finie. Une image toutes les 33 ms, horloge réelle.
+pub fn capture_seq(
+    dossier: &Path,
+    plan: &str,
+    notes: &str,
+    s: crate::app::Settings,
+    (w, h): (usize, usize),
+    pret: impl Fn(&crate::app::App) -> bool,
+    mut etape: impl FnMut(&mut crate::app::App, &mut Seq) -> bool,
+) {
+    use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+    use std::io::{Read, Seek, Write};
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    socle::i18n::init(&[("en", include_str!("../lang/en.txt"))], &std::env::var("CAPTURE_LANG").unwrap_or_else(|_| "fr".into()));
+    let _ = std::fs::remove_dir_all(dossier);
+    std::fs::create_dir_all(dossier).unwrap();
+    let mut buf = vec![0u32; w * h];
+    let mut dernier: Vec<u32> = Vec::new();
+    let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+    let ctx = egui::Context::default();
+    let ppp: f32 = std::env::var("CAPTURE_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    ctx.set_zoom_factor(ppp);
+    let mut app = crate::app::App::new(&ctx, s);
+    let mut seq = Seq { t: 0, ppp, textes: Vec::new(), entrees: Vec::new(), relacher: None, faits: Default::default(), journal: Vec::new(), glisses: Vec::new(), deposes: Vec::new(), tirage: None };
+    // images brutes d'abord (rapide), PNG après la séquence : l'encodage ne ralentit pas le rendu
+    let brut_chemin = dossier.join("images.brut");
+    let mut brut = std::fs::File::create(&brut_chemin).unwrap();
+    let mut images: Vec<u64> = Vec::new();
+    let lancement = std::time::Instant::now();
+    let mut debut: Option<std::time::Instant> = None;
+    let (mut n, mut pire, mut fini) = (0u32, 0u128, false);
+    loop {
+        let t_boucle = std::time::Instant::now();
+        if debut.is_none() && n >= 45 && pret(&app) {
+            debut = Some(std::time::Instant::now());
+        }
+        let mut events = Vec::new();
+        if let Some(d) = debut {
+            seq.t = d.elapsed().as_millis() as u64;
+            if let Some(p) = seq.relacher.take() {
+                seq.entrees.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+            }
+            seq.suite_du_tirage();
+            fini = etape(&mut app, &mut seq);
+            events = std::mem::take(&mut seq.entrees);
+        }
+        let t_image = std::time::Instant::now();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32) / ppp)),
+            time: Some(lancement.elapsed().as_secs_f64()),
+            predicted_dt: 1.0 / 30.0,
+            events,
+            hovered_files: seq.glisses.iter().map(|p| egui::HoveredFile { path: Some(p.clone()), ..Default::default() }).collect(),
+            dropped_files: std::mem::take(&mut seq.deposes).into_iter().map(|p| std::sync::Arc::new(Depose(p)) as egui::DroppedFileHandle).collect(),
+            ..Default::default()
+        };
+        let mut o = ctx.run_ui(raw, |ui| {
+            app.tick();
+            let go = 1u64 << 30;
+            app.drives = vec![
+                crate::fsx::Drive { root: PathBuf::from(r"C:\"), fixed: true, label: "System".into(), total: 476 * go, free: 182 * go },
+                crate::fsx::Drive { root: PathBuf::from(r"D:\"), fixed: true, label: "Data".into(), total: 931 * go, free: 604 * go },
+            ];
+            app.draw(ui);
+            app.apply_actions();
+        });
+        seq.textes.clear();
+        o.shapes.iter().for_each(|c| textes_peints(&c.shape, &mut seq.textes));
+        let prims = ctx.tessellate(o.shapes, o.pixels_per_point);
+        app.hab.composer(&ctx, &mut buf, w, h);
+        let px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut buf[..]);
+        renderer.render(&mut BufferMutRef::new(px, w, h), &prims, &o.textures_delta, o.pixels_per_point);
+        o.textures_delta.clear();
+        n += 1;
+        if debut.is_some() {
+            if buf != dernier {
+                brut.write_all(bytemuck::cast_slice(&buf[..])).unwrap();
+                images.push(seq.t);
+                dernier.clone_from(&buf);
+            }
+            pire = pire.max(t_image.elapsed().as_millis());
+        }
+        if fini || lancement.elapsed().as_secs() > 60 {
+            break;
+        }
+        // cadence : une image toutes les 33 ms (au plus tôt)
+        std::thread::sleep((t_boucle + std::time::Duration::from_millis(33)).saturating_duration_since(std::time::Instant::now()));
+    }
+    drop(brut);
+    let mut brut = std::fs::File::open(&brut_chemin).unwrap();
+    brut.rewind().unwrap();
+    let mut octets = vec![0u8; w * h * 4];
+    let mut liste = Vec::new();
+    for (i, t) in images.iter().enumerate() {
+        brut.read_exact(&mut octets).unwrap();
+        let v: &[u32] = bytemuck::cast_slice(&octets[..]);
+        let rgba: Vec<u8> = v.iter().flat_map(|&v| [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]).collect();
+        let f = format!("{i:04}.png");
+        image::RgbaImage::from_raw(w as u32, h as u32, rgba).unwrap().save(dossier.join(&f)).unwrap();
+        liste.push(serde_json::json!({"t": t, "f": f}));
+    }
+    drop(brut);
+    let _ = std::fs::remove_file(&brut_chemin);
+    let meta = serde_json::json!({"shot": plan, "size": [w, h], "end": seq.t, "frames": liste, "events": seq.journal, "notes": notes});
+    std::fs::write(dossier.join("meta.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    println!("SEQ {plan} : {} images uniques sur {n} rendues, pire image {pire} ms, étapes {:?}", images.len(), seq.faits);
+}
+
+/// Réglages communs des séquences : anglais, thème sombre, fond inventé, accès rapide inventé.
+fn reglages_seq(racine: &Path, onglet: &Path) -> crate::app::Settings {
+    let quick: Vec<_> = ["Desktop", "Documents", "Downloads", "Photos", "Projects", "Shared"].iter().map(|n| crate::places::QuickItem { name: (*n).into(), path: racine.join(n) }).collect();
+    for q in &quick {
+        std::fs::create_dir_all(&q.path).unwrap();
+    }
+    let mut apparence = socle::theme::Apparence::default();
+    apparence.fond = Some(socle::theme::fond::Fond {
+        source: socle::theme::fond::Source::Image { chemin: PathBuf::from(r"C:\Dev\suite\demo\fond.jpg") },
+        flou: 0.12,
+        voile: 0.08,
+        verre: 0.4,
+        ..Default::default()
+    });
+    apparence.accent = socle::theme::ModeAccent::Appli;
+    apparence.taille_texte = 1.0;
+    crate::app::Settings { langue: "en".into(), tabs: vec![onglet.to_path_buf()], dark: Some(true), preview: false, quick_custom: Some(quick), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
+}
+
+fn dossier_seq(p: &Path, minutes: u64) {
+    std::fs::create_dir_all(p).unwrap();
+    set_age(p, minutes);
+}
+
+fn fichier_seq(p: &Path, taille: usize, minutes: u64) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, vec![7u8; taille]).unwrap();
+    set_age(p, minutes);
+}
+
+/// (sortie, racine inventée) : `CAPTURE_DIR`, `CAPTURE_ROOT` (vidée).
+fn dossiers_seq() -> (PathBuf, PathBuf) {
+    let racine = PathBuf::from(std::env::var("CAPTURE_ROOT").unwrap());
+    let _ = std::fs::remove_dir_all(&racine);
+    (PathBuf::from(std::env::var("CAPTURE_DIR").unwrap()), racine)
+}
+
+/// s03 : trois fichiers changent sur le disque, les lignes s'allument (vrai chemin : `notify`).
+/// `CAPTURE_LANG=en CAPTURE_PPP=1.25 CAPTURE_ROOT=<dossier vide> CAPTURE_DIR=<sortie> cargo test --release seq_live -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn seq_live() {
+    let (out, racine) = dossiers_seq();
+    let dir = racine.join("Projects").join("weather-app");
+    for (i, (nom, taille)) in [("src", 0), ("assets", 0), ("Cargo.toml", 640), ("Cargo.lock", 18_200), ("README.md", 2_300), ("LICENSE", 1_070), ("main.rs", 4_100), ("config.rs", 1_900), ("cities.json", 48_000), ("icons.svg", 12_400), ("notes.txt", 820), ("build.rs", 540), ("CHANGELOG.md", 3_300)].iter().enumerate() {
+        if *taille == 0 {
+            dossier_seq(&dir.join(nom), 60 * 24 * (3 + i as u64));
+        } else {
+            fichier_seq(&dir.join(nom), *taille, 60 * (5 + 31 * i as u64));
+        }
+    }
+    let d = dir.clone();
+    capture_seq(
+        &out.join("s03-files-live"),
+        "s03-files-live",
+        "Real path: the test writes forecast.rs (t~600) and api.rs (t~1100) and rewrites README.md (t~1600) on disk; the app's own folder watcher (notify) lights the rows. Nothing is clicked. Highlight fades linearly over 8 s per row (captured to its end). Times are the app's real clock.",
+        reglages_seq(&racine, &dir),
+        (1600, 1000),
+        |app| app.hab.avec_image() && app.tab().view.len() >= 13,
+        move |_, s| {
+            if s.une_fois("forecast.rs", Some(600)) {
+                std::fs::write(d.join("forecast.rs"), vec![7u8; 3_400]).unwrap();
+            }
+            if s.une_fois("api.rs", Some(1100)) {
+                std::fs::write(d.join("api.rs"), vec![7u8; 2_750]).unwrap();
+            }
+            if s.une_fois("README.md", Some(1600)) {
+                std::fs::write(d.join("README.md"), vec![7u8; 2_460]).unwrap();
+            }
+            s.t >= 10_000
+        },
+    );
+}
+
+/// s04 : coffre ouvert par mot de passe, sélection ajoutée, coffre refermé, écran verrouillé.
+/// Mêmes variables que `seq_live`.
+#[test]
+#[ignore]
+fn seq_vault() {
+    use crate::coffre::{self, Coffre, Note};
+    let (out, racine) = dossiers_seq();
+    let dir = racine.join("Documents");
+    for (i, (nom, taille)) in [("Budget 2026.xlsx", 48_000), ("Holiday plan.md", 900), ("Lease agreement.pdf", 910_000), ("Meeting notes.pdf", 380_000), ("passport-scan.pdf", 1_240_000), ("Q3 report.docx", 210_000), ("Resume - Alex.docx", 64_000), ("tax-2025.pdf", 702_000)].iter().enumerate() {
+        fichier_seq(&dir.join(nom), *taille, 60 * (7 + 53 * i as u64));
+    }
+    dossier_seq(&dir.join("Contracts"), 60 * 24 * 19);
+    let chemin = racine.join("Private.vault");
+    let mdp = "maple-river-42"; // inventé, pour ce coffre de démonstration seulement
+    {
+        let mut c = Coffre::creer(&chemin, mdp).unwrap();
+        c.contenu.notes.push(Note { titre: "Home insurance".into(), texte: "Policy: HX-204-118\nHelpline: 555 0142\nRenewal: March".into() });
+        c.enregistrer().unwrap();
+    }
+    let choisis = [dir.join("passport-scan.pdf"), dir.join("tax-2025.pdf")];
+    capture_seq(
+        &out.join("s04-files-vault"),
+        "s04-files-vault",
+        "Real vault code on an invented vault file (created by the test with an invented password, one invented note). The vault is a centred dialog inside the main window. Unlock = real Argon2id + XChaCha20-Poly1305 (spinner while it runs). 'Add selection (2 files)' really copies the two selected invented files into the vault. 'Lock vault' closes the dialog and shows the toast 'Vault locked'; the 'Vault locked' screen with the password field appears when the sidebar entry is clicked again (4th click). The sidebar shield is accent-coloured when locked and amber when unlocked. Windows Hello is not enabled on this vault (no system prompt).",
+        reglages_seq(&racine, &dir),
+        (1600, 1000),
+        |app| app.hab.avec_image() && app.tab().view.len() >= 9,
+        move |app, s| {
+            if s.une_fois("prepare", Some(0)) {
+                coffre::fermer();
+                app.coffre.chemin = chemin.clone();
+                app.tabs[0].selected = choisis.iter().cloned().collect();
+                app.tabs[0].cursor = Some(choisis[1].clone());
+            }
+            if s.une_fois("survol-coffre", Some(350)) {
+                s.survol(s.centre("Vault"));
+            }
+            if s.une_fois("clic-coffre", s.apres("survol-coffre", 150)) {
+                s.clic(s.centre("Vault"), "Vault (sidebar)");
+            }
+            let tape = s.taper("mdp", s.apres("clic-coffre", 800), 90, mdp);
+            if tape {
+                s.une_fois("mdp-fini", Some(0));
+            }
+            // (Entrée ne valide pas ce champ quand Windows Hello n'est pas activé : il reprend le
+            // focus avant le test `lost_focus` ; on clique donc « Ouvrir », comme un utilisateur)
+            if s.une_fois("survol-ouvrir", s.apres("mdp-fini", 250)) {
+                s.survol(s.centre("Open"));
+            }
+            if s.une_fois("clic-ouvrir", s.apres("survol-ouvrir", 150)) {
+                s.clic(s.centre("Open"), "Open");
+            }
+            if coffre::est_ouvert() {
+                s.une_fois("ouvert", Some(0));
+            }
+            if s.une_fois("survol-ajouter", s.apres("ouvert", 750)) {
+                s.survol(s.centre("Add selection (2 files)"));
+            }
+            if s.une_fois("clic-ajouter", s.apres("survol-ajouter", 150)) {
+                s.clic(s.centre("Add selection (2 files)"), "Add selection (2 files)");
+            }
+            if coffre::ouvert().as_ref().is_some_and(|o| o.coffre.contenu.fichiers.len() == 2) {
+                s.une_fois("ajoutes", Some(0));
+            }
+            if s.une_fois("survol-fermer", s.apres("ajoutes", 1000)) {
+                s.survol(s.centre("Lock vault"));
+            }
+            if s.une_fois("clic-fermer", s.apres("survol-fermer", 150)) {
+                s.clic(s.centre("Lock vault"), "Lock vault");
+            }
+            if s.une_fois("survol-coffre-2", s.apres("clic-fermer", 750)) {
+                s.survol(s.centre("Vault"));
+            }
+            if s.une_fois("clic-coffre-2", s.apres("survol-coffre-2", 150)) {
+                s.clic(s.centre("Vault"), "Vault (sidebar)");
+            }
+            s.apres("clic-coffre-2", 1500).is_some_and(|f| s.t >= f)
+        },
+    );
+    coffre::fermer();
+}
+
+/// s05 : dossier synchronisé, trois fichiers arrivent puis se terminent un par un. État de synchro
+/// factice (comme `capture_synchro`) : Syncthing n'est jamais lancé, aucun réseau.
+#[test]
+#[ignore]
+fn seq_sync() {
+    use crate::synchro::{Device, Folder, Snapshot};
+    let (out, racine) = dossiers_seq();
+    let dir = racine.join("Shared").join("Studio-project");
+    for (i, (nom, taille)) in [("brief.docx", 84_000), ("budget.xlsx", 52_000), ("contacts.csv", 6_400), ("logo.svg", 18_000), ("moodboard.png", 2_300_000), ("notes.md", 1_900), ("planning.pdf", 410_000), ("storyboard.pdf", 3_800_000)].iter().enumerate() {
+        fichier_seq(&dir.join(nom), *taille, 60 * (9 + 47 * i as u64));
+    }
+    let neufs: [(&str, usize); 3] = [("shot-01.jpg", 4_200_000), ("shot-02.jpg", 2_600_000), ("voiceover.wav", 1_800_000)];
+    let mut s = reglages_seq(&racine, &dir);
+    s.sync = true;
+    let d = dir.clone();
+    let etat = move |restants: &[(&str, usize)]| Snapshot {
+        my_id: "AAAAAAA".into(),
+        my_name: "Desk-PC".into(),
+        devices: vec![Device { id: "LAPTOP1-X".into(), name: "Laptop".into(), connected: true }, Device { id: "STUDIO1-X".into(), name: "Studio-PC".into(), connected: true }],
+        folders: vec![Folder {
+            id: "f".into(),
+            label: "Studio-project".into(),
+            path: d.clone(),
+            devices: vec!["LAPTOP1-X".into(), "STUDIO1-X".into()],
+            state: if restants.is_empty() { "idle".into() } else { "syncing".into() },
+            need_files: restants.len() as u64,
+            need_bytes: restants.iter().map(|r| r.1 as u64).sum(),
+            busy: restants.iter().map(|r| r.0.to_string()).collect(),
+            ..Default::default()
+        }],
+        pending: vec![],
+    };
+    let d = dir.clone();
+    capture_seq(
+        &out.join("s05-files-sync"),
+        "s05-files-sync",
+        "Sync state is FAKED (no Syncthing, no network): the test sets the same Snapshot the Syncthing poller would produce. The three files are really written to the sandbox folder at t~500 (so the app's watcher also lights the rows 'created', fading over 8 s). The sidebar counter is a SIZE, not a file count (real wording): 'Syncing… · 8.2 MB left' style, then 'Up to date · 2 PCs connected'. Badges: amber refresh arrows = syncing, green check = synced. Nothing is clicked.",
+        s,
+        (1600, 1000),
+        |app| app.hab.avec_image() && app.tab().view.len() >= 8,
+        move |app, s| {
+            if s.une_fois("prepare", Some(0)) {
+                app.sync.snap = Some(etat(&[]));
+            }
+            if s.une_fois("arrivee", Some(500)) {
+                for (nom, taille) in neufs {
+                    std::fs::write(d.join(nom), vec![7u8; taille]).unwrap();
+                }
+                app.sync.snap = Some(etat(&neufs));
+            }
+            if s.une_fois("fini-1", Some(1300)) {
+                app.sync.snap = Some(etat(&neufs[1..]));
+            }
+            if s.une_fois("fini-2", Some(1800)) {
+                app.sync.snap = Some(etat(&neufs[2..]));
+            }
+            if s.une_fois("fini-3", Some(2300)) {
+                app.sync.snap = Some(etat(&[]));
+            }
+            s.t >= 9400
+        },
+    );
+}
+
+/// s06 : Ctrl+K, « phone », Entrée → fenêtre « Recevoir depuis le téléphone » ; un fichier arrive.
+/// Le lien écoute sur 127.0.0.1 seulement (mode test) ; l'adresse affichée est inventée.
+/// La page servie au téléphone est enregistrée dans `phone-page.html` (pour la capture côté téléphone).
+#[test]
+#[ignore]
+fn seq_phone() {
+    use std::io::{Read, Write};
+    let (out, racine) = dossiers_seq();
+    let dir = racine.join("Photos");
+    for (i, (nom, taille)) in [("beach-01.jpg", 3_100_000), ("beach-02.jpg", 2_800_000), ("birthday.jpg", 2_200_000), ("garden.png", 4_600_000), ("hike-panorama.jpg", 6_900_000), ("kitchen-plan.png", 880_000), ("sunset.jpg", 1_900_000)].iter().enumerate() {
+        fichier_seq(&dir.join(nom), *taille, 60 * (11 + 71 * i as u64));
+    }
+    dossier_seq(&dir.join("Trip 2026"), 60 * 24 * 40);
+    let sortie = out.join("s06-files-phone");
+    let (sortie2, d) = (sortie.clone(), dir.clone());
+    capture_seq(
+        &sortie,
+        "s06-files-phone",
+        "Real palette and real phone window (receive mode). The link server is real but bound to 127.0.0.1 only (app test mode); the displayed address and the QR code use the invented 192.168.1.20 (same port and token). 'photo.jpg received' comes from a real upload to that loopback server made by the test (same request the phone page sends); the file lands in the open sandbox folder, so its row also lights up behind the dialog. phone-page.html is the page that server really served.",
+        reglages_seq(&racine, &dir),
+        (1600, 1000),
+        |app| app.hab.avec_image() && app.tab().view.len() >= 8,
+        move |app, s| {
+            if s.une_fois("ctrl-k", Some(450)) {
+                s.touche(egui::Key::K, egui::Modifiers { ctrl: true, command: true, ..Default::default() }, "Ctrl+K");
+            }
+            let tape = s.taper("saisie", s.apres("ctrl-k", 450), 95, "phone");
+            if tape {
+                s.une_fois("saisie-finie", Some(0));
+            }
+            if s.une_fois("entree", s.apres("saisie-finie", 450)) {
+                s.touche(egui::Key::Enter, egui::Modifiers::NONE, "Enter");
+            }
+            if let Some(url) = app.telephone.as_mut().and_then(|t| t.url_mut()) {
+                if s.une_fois("fenetre", Some(0)) {
+                    let vraie = url.clone();
+                    *url = vraie.replace("127.0.0.1", "192.168.1.20");
+                    let page = sortie2.join("phone-page.html");
+                    // « le téléphone » : la page, puis 1,7 s plus tard l'envoi d'une photo (boucle locale)
+                    std::thread::spawn(move || {
+                        let hote = vraie.trim_start_matches("http://").split('/').next().unwrap().to_string();
+                        let jeton = vraie.trim_end_matches('/').rsplit('/').next().unwrap().to_string();
+                        let requete = |tete: String, corps: &[u8]| {
+                            let mut c = std::net::TcpStream::connect(&hote).unwrap();
+                            c.write_all(tete.as_bytes()).unwrap();
+                            c.write_all(corps).unwrap();
+                            let mut tout = Vec::new();
+                            let _ = c.read_to_end(&mut tout);
+                            tout
+                        };
+                        let r = requete(format!("GET /{jeton}/ HTTP/1.1\r\nHost: {hote}\r\nConnection: close\r\n\r\n"), b"");
+                        let i = r.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                        std::fs::write(page, &r[i + 4..]).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(1700));
+                        let photo = vec![7u8; 2_400_000];
+                        requete(format!("POST /{jeton}/r?n=photo.jpg HTTP/1.1\r\nHost: {hote}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", photo.len()), &photo);
+                    });
+                }
+            }
+            if d.join("photo.jpg").exists() {
+                s.une_fois("recu", Some(0));
+            }
+            s.apres("recu", 3000).is_some_and(|f| s.t >= f)
+        },
+    );
+}
+
+/// s15 : Apparence ouverte par la roue dentée, image déposée sur la fenêtre → nouveau fond.
+/// `CAPTURE_FOND=<image>` (défaut : C:\Dev\copper-media\assets\night-forest.jpg).
+#[test]
+#[ignore]
+fn seq_appearance() {
+    let (out, racine) = dossiers_seq();
+    let dir = racine.join("Documents");
+    for (i, (nom, taille)) in [("Budget 2026.xlsx", 48_000), ("Holiday plan.md", 900), ("Lease agreement.pdf", 910_000), ("Meeting notes.pdf", 380_000), ("Q3 report.docx", 210_000), ("Resume - Alex.docx", 64_000), ("Trip photos.zip", 18_400_000), ("Workshop slides.pptx", 5_200_000)].iter().enumerate() {
+        fichier_seq(&dir.join(nom), *taille, 60 * (7 + 53 * i as u64));
+    }
+    dossier_seq(&dir.join("Contracts"), 60 * 24 * 19);
+    dossier_seq(&dir.join("Taxes"), 60 * 24 * 90);
+    let image = PathBuf::from(std::env::var("CAPTURE_FOND").unwrap_or_else(|_| r"C:\Dev\copper-media\assets\night-forest.jpg".into()));
+    assert!(image.is_file());
+    let lire = |nom: &str, defaut: f32| std::env::var(nom).ok().and_then(|v| v.parse().ok()).unwrap_or(defaut);
+    // réglages qu'un utilisateur fait dans ce panneau pour que l'image se voie sous le verre
+    let (flou_verre, verre) = (lire("CAPTURE_FLOU_VERRE", 0.2), lire("CAPTURE_VERRE", 0.35));
+    let roue = egui::pos2(1161.6, 82.4); // roue dentée « Apparence » de la barre d'outils (1600 × 1000 à 1,25)
+    capture_seq(
+        &out.join("s15-files-appearance"),
+        "s15-files-appearance",
+        "Real Appearance panel (gear button, tooltip 'Appearance'). The panel has NO 'choose an image' button and no file dialog: a user types/pastes a path in the field or drops an image on the window while the panel is open. The shot uses the drop: the test feeds egui the same hovered_files / dropped_files a real drag from another app produces ('drag' and 'drop' events; the overlay reads 'Drop to set as background'). The background then really loads and the whole window re-skins (no fade: the app switches in one frame). Then the 'Glass blur' and 'Glass tint' sliders are dragged with real pointer events ('drag' events: from, to, dur) so the picture reads through the panels, and the panel is closed with its X.",
+        reglages_seq(&racine, &dir),
+        (1600, 1000),
+        |app| app.hab.avec_image() && app.tab().view.len() >= 10,
+        move |app, s| {
+            let milieu = egui::pos2(640.0, 430.0);
+            if s.une_fois("survol-roue", Some(400)) {
+                s.survol(roue);
+            }
+            if s.une_fois("clic-roue", s.apres("survol-roue", 150)) {
+                s.clic(roue, "Appearance (gear)");
+            }
+            if s.une_fois("glisser", s.apres("clic-roue", 1100)) {
+                assert!(app.apparence_ouverte, "la roue dentée n'est pas sous le clic");
+                s.glisser(milieu, &image);
+            }
+            if s.une_fois("deposer", s.apres("glisser", 800)) {
+                s.deposer(milieu);
+            }
+            // curseurs « Glass blur » puis « Glass tint » : tirés comme à la souris (poignée = valeur affichée)
+            let curseur = |s: &Seq, libelle: &str, vers: f32| {
+                let y = s.centre(libelle).y;
+                let lu = s.textes.iter().find(|(t, r)| t.ends_with(" %") && (r.center().y - y).abs() < 8.0).and_then(|(t, _)| t.trim_end_matches(" %").parse::<f32>().ok()).unwrap();
+                let x = |v: f32| 147.5 + v * 305.6;
+                (egui::pos2(x(lu / 100.0), y), egui::pos2(x(vers), y))
+            };
+            if s.une_fois("flou-verre", s.apres("deposer", 1100)) {
+                let (de, a) = curseur(s, "Glass blur", flou_verre);
+                s.tirer(de, a, 700, "Glass blur slider");
+            }
+            if s.une_fois("teinte-verre", s.apres("flou-verre", 1200)) {
+                let (de, a) = curseur(s, "Glass tint", verre);
+                s.tirer(de, a, 700, "Glass tint slider");
+            }
+            if s.une_fois("survol-croix", s.apres("teinte-verre", 1500)) {
+                let f = app.ctx.memory(|m| m.area_rect(egui::Id::new("apparence"))).unwrap();
+                let titre = s.textes("Appearance").into_iter().find(|r| f.contains(r.center())).unwrap();
+                let croix = egui::pos2(f.right() - 18.5, titre.center().y);
+                s.survol(croix);
+                s.faits.insert("croix-x", croix.x as u64);
+                s.faits.insert("croix-y", croix.y as u64);
+            }
+            if s.une_fois("clic-croix", s.apres("survol-croix", 150)) {
+                s.clic(egui::pos2(s.faits["croix-x"] as f32 + 0.5, s.faits["croix-y"] as f32 + 0.5), "Close (X of the Appearance panel)");
+            }
+            if s.une_fois("sortie", s.apres("clic-croix", 400)) {
+                s.sortir();
+            }
+            s.apres("clic-croix", 2400).is_some_and(|f| s.t >= f)
+        },
+    );
+}

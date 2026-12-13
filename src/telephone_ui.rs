@@ -14,6 +14,14 @@ pub struct TelWin {
     journal: Vec<(String, bool)>,
 }
 
+#[cfg(test)]
+impl TelWin {
+    /// Captures : l'adresse affichée (et celle du code QR), pour la remplacer par une inventée.
+    pub fn url_mut(&mut self) -> Option<&mut String> {
+        self.serveur.as_mut().ok().map(|s| &mut s.url)
+    }
+}
+
 impl App {
     /// Ouvre la fenêtre et démarre le lien (sur l'adresse locale du PC).
     pub fn telephone_ouvrir(&mut self, mode: Mode) {
