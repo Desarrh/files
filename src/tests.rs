@@ -3075,3 +3075,69 @@ fn seq_appearance() {
         },
     );
 }
+
+/// Une image de l'appli sans fenêtre, avec des événements egui (jamais d'entrée simulée au
+/// niveau du système, règle n° 0).
+fn image_avec(ctx: &egui::Context, app: &mut crate::app::App, events: Vec<egui::Event>) {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), focused: true, events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.tick();
+        app.handle_keys();
+        app.draw(ui);
+        app.apply_actions();
+    });
+    out.textures_delta.clear();
+}
+
+fn touche(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+/// Entrée dans le champ du mot de passe ouvre le coffre (et crée un coffre neuf), sans clic.
+#[test]
+fn coffre_entree_valide_le_mot_de_passe() {
+    use crate::coffre;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let _verrou = crate::coffre::TEST_OUVERT.lock().unwrap_or_else(|e| e.into_inner());
+    let d = tmpdir("coffre-entree");
+    let chemin = d.join("essai.coffre");
+    let mdp = "cheval correct pile agrafe";
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    let attendre = |app: &mut crate::app::App, fini: &dyn Fn(&crate::app::App) -> bool| {
+        let t0 = std::time::Instant::now();
+        while !fini(app) && t0.elapsed().as_secs() < 30 {
+            image_avec(&ctx, app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    // 1. création : les deux champs, Entrée dans le second
+    coffre::fermer();
+    app.coffre_montrer(Some(chemin.clone()));
+    attendre(&mut app, &|a| a.coffre.au_repos());
+    for (i, id) in ["coffre.mdp", "coffre.mdp2"].iter().enumerate() {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(*id)));
+        image_avec(&ctx, &mut app, vec![]);
+        let mut ev = vec![egui::Event::Text(mdp.into())];
+        if i == 1 {
+            ev.push(touche(egui::Key::Enter, true));
+        }
+        image_avec(&ctx, &mut app, ev);
+        image_avec(&ctx, &mut app, vec![touche(egui::Key::Enter, false)]);
+    }
+    attendre(&mut app, &|_| coffre::est_ouvert());
+    assert!(coffre::est_ouvert() && chemin.exists(), "Entrée crée le coffre");
+    // 2. déverrouillage : le champ a le focus tout seul, on tape puis Entrée
+    coffre::fermer();
+    app.coffre_montrer(Some(chemin.clone()));
+    attendre(&mut app, &|a| a.coffre.au_repos());
+    image_avec(&ctx, &mut app, vec![]);
+    image_avec(&ctx, &mut app, vec![egui::Event::Text(mdp.into()), touche(egui::Key::Enter, true)]);
+    image_avec(&ctx, &mut app, vec![touche(egui::Key::Enter, false)]);
+    attendre(&mut app, &|_| coffre::est_ouvert());
+    assert!(coffre::est_ouvert(), "Entrée ouvre le coffre");
+    coffre::fermer();
+    drop(app);
+    let _ = std::fs::remove_dir_all(d);
+}

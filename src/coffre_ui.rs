@@ -74,8 +74,23 @@ impl CoffreUi {
     }
 }
 
-fn mdp_field(ui: &mut Ui, s: &mut Zeroizing<String>, hint: &str) -> egui::Response {
-    ui.add(egui::TextEdit::singleline(&mut **s).password(true).hint_text(hint).desired_width(260.0))
+/// Champ de mot de passe ; `id` fixe (`coffre.mdp`, `coffre.mdp2`) : le focus survit au texte d'aide.
+fn mdp_field(ui: &mut Ui, s: &mut Zeroizing<String>, id: &str, hint: &str) -> egui::Response {
+    ui.add(egui::TextEdit::singleline(&mut **s).id(egui::Id::new(id)).password(true).hint_text(hint).desired_width(260.0))
+}
+
+/// Entrée dans le champ : il a encore le focus (le déverrouillage le redemande à chaque image,
+/// donc il ne le « perd » jamais) ou vient de le rendre.
+fn entree(ui: &Ui, r: &egui::Response) -> bool {
+    (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+#[cfg(test)]
+impl CoffreUi {
+    /// Plus de travail en cours (disponibilité de Windows Hello connue, rien n'est chiffré).
+    pub fn au_repos(&self) -> bool {
+        self.travail.is_none() && self.hello_dispo.is_some()
+    }
 }
 
 impl App {
@@ -293,11 +308,11 @@ impl App {
         ui.label(tr!("Un fichier chiffré pour tes notes privées (mots de passe, infos perso) et quelques fichiers."));
         ui.label(RichText::new(self.coffre.chemin.display().to_string()).color(self.pal.muted).size(12.0));
         ui.add_space(6.0);
-        mdp_field(ui, &mut self.coffre.mdp, tr!("Mot de passe (12 caractères au moins)"));
-        let r = mdp_field(ui, &mut self.coffre.mdp2, tr!("Le même, une 2ᵉ fois"));
+        mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Mot de passe (12 caractères au moins)"));
+        let r = mdp_field(ui, &mut self.coffre.mdp2, "coffre.mdp2", tr!("Le même, une 2ᵉ fois"));
         ui.label(RichText::new(tr!("Sans ce mot de passe, personne ne peut ouvrir le coffre, pas même toi : note-le dans un endroit sûr. Windows Hello pourra ensuite l’ouvrir plus vite.")).color(self.pal.muted).size(12.0));
         let busy = self.coffre.travail.is_some();
-        let ok = ui.add_enabled(!busy, egui::Button::new(tr!("Créer le coffre"))).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+        let ok = ui.add_enabled(!busy, egui::Button::new(tr!("Créer le coffre"))).clicked() || entree(ui, &r);
         if busy {
             ui.spinner();
         }
@@ -341,11 +356,11 @@ impl App {
                 Err(e) => Resultat::Refus(e),
             });
         }
-        let r = mdp_field(ui, &mut self.coffre.mdp, tr!("Mot de passe"));
+        let r = mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Mot de passe"));
         if !busy && !auto && !hello {
             r.request_focus();
         }
-        let ok = ui.add_enabled(!busy, egui::Button::new(tr!("Ouvrir"))).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+        let ok = ui.add_enabled(!busy, egui::Button::new(tr!("Ouvrir"))).clicked() || entree(ui, &r);
         if busy {
             ui.spinner();
         }
@@ -558,8 +573,8 @@ impl App {
         }
         ui.separator();
         ui.label(RichText::new(tr!("Changer le mot de passe")).strong());
-        mdp_field(ui, &mut self.coffre.mdp, tr!("Nouveau mot de passe (12 caractères au moins)"));
-        mdp_field(ui, &mut self.coffre.mdp2, tr!("Le même, une 2ᵉ fois"));
+        mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Nouveau mot de passe (12 caractères au moins)"));
+        mdp_field(ui, &mut self.coffre.mdp2, "coffre.mdp2", tr!("Le même, une 2ᵉ fois"));
         if ui.add_enabled(!busy, egui::Button::new(tr!("Changer le mot de passe"))).clicked() {
             if self.coffre.mdp.chars().count() < 12 {
                 self.coffre.erreur = Some(tr!("Mot de passe trop court : 12 caractères au moins").into());

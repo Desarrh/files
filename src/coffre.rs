@@ -479,6 +479,9 @@ pub struct Ouvert {
 }
 
 pub static OUVERT: std::sync::Mutex<Option<Ouvert>> = std::sync::Mutex::new(None);
+/// Tests qui utilisent le coffre ouvert global : un à la fois.
+#[cfg(test)]
+pub static TEST_OUVERT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Écritures en arrière-plan, l'une après l'autre ; la plus récente gagne.
 static ECRITURE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
 /// Dernière erreur d'écriture (affichée par l'interface).
@@ -950,6 +953,7 @@ mod tests {
     /// soit l'ordre réel des fils (seul test qui utilise le coffre ouvert global).
     #[test]
     fn coffre_ordre_des_ecritures() {
+        let _seul = TEST_OUVERT.lock().unwrap_or_else(|e| e.into_inner());
         let d = dossier("ordre");
         let p = d.join("a.coffre");
         for _ in 0..20 {
