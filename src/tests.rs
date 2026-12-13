@@ -2331,7 +2331,7 @@ fn capture_media() {
         apparence.taille_texte = 1.0;
         crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, quick_custom: Some(quick.clone()), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
     };
-    for (i, q) in ["", "i", "in", "inv", "invo", "invoi", "invoic", "invoice", "invoice-2", "invoice-20", "invoice-202", "invoice-2024"].iter().enumerate() {
+    for (i, q) in ["", "i", "in", "inv", "invo", "invoi", "invoic", "invoice", "invoice 2", "invoice 20", "invoice 202", "invoice 2024"].iter().enumerate() {
         let q = q.to_string();
         let q2 = q.clone();
         capture_png(&outdir.join(format!("files-{i:02}.png")), mk(), 1600, 1000, move |app, n| {
