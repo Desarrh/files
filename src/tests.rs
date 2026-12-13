@@ -2296,6 +2296,60 @@ fn capture_doc() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Captures pour la vidéo de Copper : un dossier de 10 000 fichiers inventés, puis le filtre lettre par lettre.
+/// `CAPTURE_LANG=en CAPTURE_PPP=1.25 CAPTURE_ROOT=<dossier vide> CAPTURE_DIR=<sortie> cargo test --release capture_media -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn capture_media() {
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    let root = PathBuf::from(std::env::var("CAPTURE_ROOT").unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("Archive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let kinds = [("invoice", "pdf"), ("receipt", "pdf"), ("report", "docx"), ("photo", "jpg"), ("scan", "png"), ("notes", "md"), ("backup", "zip"), ("export", "csv"), ("draft", "txt"), ("contract", "pdf")];
+    for i in 0..10_000usize {
+        let (k, e) = kinds[(i * 7 + i / 13) % kinds.len()];
+        let p = dir.join(format!("{k}-{}-{:04}.{e}", 2017 + (i * 3 + i / 31) % 10, i));
+        std::fs::write(&p, vec![7u8; 300 + (i * 7919) % 90_000]).unwrap();
+        set_age(&p, 30 + (i as u64 * 97) % (60 * 24 * 900));
+    }
+    for d in ["Desktop", "Documents", "Downloads", "Photos", "Music", "Videos"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let quick: Vec<_> = ["Desktop", "Documents", "Downloads", "Photos", "Music", "Videos"].iter().map(|n| crate::places::QuickItem { name: (*n).into(), path: root.join(n) }).collect();
+    let fond = socle::theme::fond::Fond {
+        source: socle::theme::fond::Source::Image { chemin: PathBuf::from(r"C:\Dev\suite\demo\fond.jpg") },
+        flou: 0.12,
+        voile: 0.08,
+        verre: 0.4,
+        ..Default::default()
+    };
+    let mk = || {
+        let mut apparence = socle::theme::Apparence::default();
+        apparence.fond = Some(fond.clone());
+        apparence.accent = socle::theme::ModeAccent::Appli;
+        apparence.taille_texte = 1.0;
+        crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, quick_custom: Some(quick.clone()), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
+    };
+    for (i, q) in ["", "i", "in", "inv", "invo", "invoi", "invoic", "invoice", "invoice-2", "invoice-20", "invoice-202", "invoice-2024"].iter().enumerate() {
+        let q = q.to_string();
+        let q2 = q.clone();
+        capture_png(&outdir.join(format!("files-{i:02}.png")), mk(), 1600, 1000, move |app, n| {
+            if n >= 10 && !q.is_empty() && app.tabs[0].entries.len() >= 10_000 {
+                app.ctx.memory_mut(|m| m.request_focus(egui::Id::new("search")));
+                if app.tabs[0].filter != q {
+                    app.tabs[0].filter = q.clone();
+                    app.tabs[0].view_dirty = true;
+                    let t = std::time::Instant::now();
+                    app.recompute_view(0);
+                    println!("MEDIA filter {q:?} -> {} items in {:?}", app.tabs[0].view.len(), t.elapsed());
+                }
+            }
+        }, move |app| app.hab.avec_image() && app.tabs[0].entries.len() >= 10_000 && app.tabs[0].filter == q2 && !app.tabs[0].view_dirty);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Renommage Explorateur → Files : commandes reconnues comme les nôtres, valeurs « Exécuter » repointées.
 #[test]
 fn renommage_inscriptions() {
