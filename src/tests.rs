@@ -3859,3 +3859,154 @@ fn lien_actif_retient_copper_seul() {
     assert!(demander_arret(), "lien fini : fermeture acceptée");
     let _ = std::fs::remove_dir_all(d);
 }
+
+const ESSAI_072: &str = r"C:\Dev\maquettes\socle-072";
+
+/// Réglages éloignés du thème d'essai : fonds de vue, accent, coins, taille du texte et densité à soi.
+fn apparence_autre() -> socle::theme::Apparence {
+    use socle::theme::fond::{Fond, Source};
+    let mut a = socle::theme::Apparence { theme: Some(socle::theme::ModeTheme::Clair), accent: socle::theme::ModeAccent::Perso(0xB03060), arrondi: Some(4), taille_texte: 1.15, densite: socle::theme::perso::Densite::Compacte, ..Default::default() };
+    a.vues.insert("bureau".into(), Fond { source: Source::Uni, ..Default::default() });
+    a.vues.insert("dev".into(), Fond { source: Source::Uni, verre: 0.9, ..Default::default() });
+    a
+}
+
+/// Trajet complet du thème : image mise en fond dans la vue Bureau, partagée et exportée, puis
+/// importée ou adoptée par un Files réglé autrement, dans les deux vues et après redémarrage.
+#[test]
+fn theme_partage_exporte_importe() {
+    use crate::app::{Action, App, Settings};
+    use socle::theme::fond::{Fond, Source};
+    let d = tmpdir("theme");
+    let image = d.join("mon fond.png");
+    image::RgbImage::from_fn(320, 200, |x, y| image::Rgb([20 + (x / 8) as u8, 150 + (y / 4) as u8, 190])).save(&image).unwrap();
+    let ouvrir = |ctx: &egui::Context, socle: &str, s: Settings| {
+        let mut app = App::new(ctx, Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, ..s });
+        std::fs::create_dir_all(d.join(socle)).unwrap();
+        app.hab.set_dossier_socle(d.join(socle));
+        app
+    };
+    // ce que l'on voit : couleurs, coins, fond, police, taille du texte et densité
+    let aspect = |a: &App| (*a.hab.palette(), a.pal, a.hab.arrondi(), a.hab.fond_affiche(), a.hab.apparence.police.clone(), a.hab.apparence.taille_texte, a.hab.densite());
+    let pret = |a: &App| a.hab.calques().is_some_and(|c| c.chemin.is_some());
+
+    // (le fond n'est préparé, et l'accent tiré de l'image, qu'au rendu)
+    let tourner = |ctx: &egui::Context, app: &mut App, fini: &dyn Fn(&App) -> bool| {
+        let (mut buf, t0) = (vec![0u32; 640 * 480], std::time::Instant::now());
+        loop {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.tick();
+                app.draw(ui);
+                app.apply_actions();
+            });
+            out.textures_delta.clear();
+            app.hab.composer(ctx, &mut buf, 640, 480);
+            if fini(app) {
+                return;
+            }
+            assert!(t0.elapsed().as_secs() < 30, "trop long");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    // l'utilisateur : un fond propre à la vue Bureau, un autre à la vue Dev
+    let ctx = egui::Context::default();
+    let mut envoi = socle::theme::Apparence { theme: Some(socle::theme::ModeTheme::Sombre), police: Some("Arial".into()), ..Default::default() };
+    for (vue, verre) in [("bureau", 0.5), ("dev", 0.9)] {
+        envoi.vues.insert(vue.into(), Fond { source: Source::Uni, verre, exact: true, ..Default::default() });
+    }
+    let mut a = ouvrir(&ctx, "Socle", Settings { apparence: envoi, ..Default::default() });
+    tourner(&ctx, &mut a, &|a| !a.tab().loading);
+    a.actions.push(Action::SetBackground(image.clone()));
+    tourner(&ctx, &mut a, &pret);
+    tourner(&ctx, &mut a, &|_| true);
+    assert_eq!(a.hab.apparence.vues["bureau"].source, Source::Image { chemin: image.clone() }, "le fond est bien celui de la vue");
+    let vu = aspect(&a);
+    a.hab.partager_theme().unwrap();
+    let exporte = a.hab.exporter_theme("Le mien").unwrap();
+
+    // relecture des deux fichiers
+    let json = |p: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap();
+    let accent = { let c = vu.0.accent; (u64::from(c.r()) << 16) | (u64::from(c.g()) << 8) | u64::from(c.b()) };
+    let (partage, fichier) = (json(&d.join(r"Socle\theme-partage.json")), json(&exporte));
+    for t in [&partage["theme"], &fichier] {
+        assert_eq!(t["fond"]["source"]["type"], "image", "{t}");
+        assert_eq!(t["fond"]["verre"], 0.5);
+        assert_eq!(t["aspect"]["accent_image"][1], accent, "accent tiré de l'image");
+        assert_eq!(t["police"], "Arial");
+    }
+    assert_eq!(partage["theme"]["fond"]["source"]["chemin"], image.to_string_lossy().as_ref());
+    assert!(fichier["image"]["base64"].as_str().unwrap().len() > 100, "image jointe au fichier");
+
+    // un autre Files, réglé autrement : import du fichier, puis adoption du thème partagé
+    std::fs::rename(&image, d.join("déplacée.png")).unwrap(); // (le fichier exporté se suffit)
+    for import in [true, false] {
+        if !import {
+            std::fs::rename(d.join("déplacée.png"), &image).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut b = ouvrir(&ctx, if import { "Socle ailleurs" } else { "Socle" }, Settings { apparence: apparence_autre(), dev: !import, ..Default::default() });
+        if import {
+            tourner(&ctx, &mut b, &|a| !a.tab().loading);
+            assert_ne!(aspect(&b).0, vu.0);
+            b.hab.importer_theme(&ctx, &exporte).unwrap();
+        }
+        // adopté dès la 1re image
+        tourner(&ctx, &mut b, &|_| true);
+        assert!(b.hab.sombre() && b.hab.apparence.vues.is_empty(), "thème et fonds de vue remplacés");
+        let reglages = serde_json::to_string(b.settings_for_save()).unwrap();
+        // les deux vues, puis après un redémarrage
+        for redemarre in [false, true] {
+            let ctx = if redemarre { egui::Context::default() } else { ctx.clone() };
+            if redemarre {
+                b = ouvrir(&ctx, "Socle vide", serde_json::from_str(&reglages).unwrap());
+            }
+            for dev in [false, true] {
+                b.s.dev = dev;
+                tourner(&ctx, &mut b, &pret);
+                tourner(&ctx, &mut b, &|_| true);
+                let mut r = aspect(&b);
+                let Source::Image { chemin } = &r.3.source else { panic!("pas d'image : {:?}", r.3) };
+                assert!(chemin.is_file() && (!import || chemin.starts_with(d.join("Socle ailleurs"))), "{}", chemin.display());
+                r.3.source = vu.3.source.clone();
+                assert_eq!(r, vu, "import {import}, redémarré {redemarre}, dev {dev}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Avant et après réception du thème d'essai commun, 1280 × 760.
+/// `CAPTURE_DIR=… cargo test capture_072 -- --ignored`
+#[test]
+#[ignore]
+fn capture_072() {
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    let d = jeu_doublons("Vacances");
+    std::fs::write(d.join("liste de courses.txt"), "pain, lait").unwrap();
+    for (etape, dev) in [("avant", false), ("apres", false), ("apres-import", false), ("apres-dev", true)] {
+        let socle = tmpdir(&format!("socle-{etape}"));
+        std::fs::create_dir_all(socle.join("themes")).unwrap();
+        if etape != "avant" && etape != "apres-import" {
+            std::fs::copy(Path::new(ESSAI_072).join(r"Socle\theme-partage.json"), socle.join("theme-partage.json")).unwrap();
+        }
+        std::fs::copy(Path::new(ESSAI_072).join(r"Socle\themes\Essai.json"), socle.join(r"themes\Essai.json")).unwrap();
+        let s = crate::app::Settings { tabs: vec![d.join(r"Photos\2026"), d.clone()], apparence: apparence_autre(), dev, global_index: false, ..Default::default() };
+        let (s2, d2, debut) = (socle.clone(), d.clone(), std::time::Instant::now());
+        capture_png(&outdir.join(format!("files-{etape}.png")), s, 1280, 760, move |app, n| {
+            match n {
+                0 => app.hab.set_dossier_socle(s2.clone()),
+                1 => app.hab.set_origine(Some((0, 0))),
+                2 => app.actions.push(crate::app::Action::SelectOnly(d2.join(r"Photos\2026\plage.png"))),
+                3 if etape == "apres-import" => println!("{}", app.hab.importer_theme(&app.ctx, &s2.join(r"themes\Essai.json")).unwrap()),
+                _ => {}
+            }
+            if n == 20 && etape != "avant" {
+                println!("{etape} : accent {:?}, coins {}, fond {:?}", app.hab.palette().accent, app.hab.arrondi(), app.hab.fond_affiche().source);
+            }
+        }, move |a| debut.elapsed().as_secs_f32() > 3.0 && (etape == "avant" || a.hab.avec_image()) && a.sizes.pending_count() == 0);
+        let _ = std::fs::remove_dir_all(socle);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}

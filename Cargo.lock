@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "explorateur"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "argon2",
  "bytemuck",
@@ -2801,8 +2801,8 @@ dependencies = [
 
 [[package]]
 name = "socle"
-version = "0.7.0"
-source = "git+https://github.com/Desarrh/socle?tag=v0.7.0#f28d33796eaf274566e3561b2c35739f3325bfae"
+version = "0.7.2"
+source = "git+https://github.com/Desarrh/socle?tag=v0.7.2#9b051d6c58281fc64f1732dbbabc0d231815175b"
 dependencies = [
  "egui",
  "image",
