@@ -604,6 +604,12 @@ pub fn drop_moves(srcs: &[PathBuf], dst: &Path, shift: bool, ctrl: bool) -> bool
 pub fn app_name() -> &'static str {
     NOM.get_or_init(|| {
         if cfg!(test) || (socle::testmode::enabled() && std::env::var_os("SOCLE_RENOMMAGE").is_none()) {
+            // Tests : réglages, index, miniatures et liens vont dans un dossier temporaire, jamais chez
+            // l'utilisateur. (Posé ici : tous ces dossiers sont demandés avec ce nom.)
+            #[cfg(test)]
+            for v in ["APPDATA", "LOCALAPPDATA"] {
+                unsafe { std::env::set_var(v, std::env::temp_dir().join("FilesTest").join(v)) };
+            }
             return "FilesTest";
         }
         renommer()

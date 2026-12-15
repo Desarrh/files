@@ -4010,3 +4010,13 @@ fn capture_072() {
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Les tests n'écrivent rien dans les vrais dossiers de l'utilisateur.
+#[test]
+fn dossiers_de_test_temporaires() {
+    let t = std::env::temp_dir();
+    let nom = crate::app::app_name();
+    for d in [socle::paths::config_dir(nom), socle::paths::cache_dir(nom), crate::partage::dir(), crate::synchro::dir(), socle::theme::perso::dossier_socle(), socle::crash::log_path(nom)] {
+        assert!(d.starts_with(&t), "{}", d.display());
+    }
+}
