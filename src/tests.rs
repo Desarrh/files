@@ -3819,3 +3819,43 @@ fn capture_070() {
     imposer(None);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Un lien d'envoi qui marche fait refuser la fermeture demandée par Copper ; fini, elle est acceptée.
+#[test]
+fn lien_actif_retient_copper() {
+    // (processus à part : les copies des autres tests compteraient aussi comme du travail en cours)
+    let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["tests::lien_actif_retient_copper_seul", "--exact", "--ignored"]).output().unwrap();
+    let sortie = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && sortie.contains("1 passed"), "{sortie}");
+}
+
+#[test]
+#[ignore]
+fn lien_actif_retient_copper_seul() {
+    use crate::partage::{Share, demander_arret, retenir, save};
+    let d = tmpdir("lien-copper");
+    let fichier = d.join("photo.png");
+    std::fs::write(&fichier, b"x").unwrap();
+    let (maintenant, jour) = (chrono::Utc::now().timestamp(), 24 * 3600);
+    let lien = |cree: i64, fin: Option<i64>, p: &Path| Share { token: "a".repeat(64), paths: vec![p.to_path_buf()], created: cree, expires: fin, ..Default::default() };
+    let mut occupe = None;
+    let mut essai = |liens: &[Share], tunnel: bool| {
+        save(&d, liens).unwrap();
+        retenir(&d, tunnel, &mut occupe);
+        occupe.is_some()
+    };
+    let actif = lien(maintenant - jour, Some(maintenant + jour), &fichier);
+    assert!(essai(std::slice::from_ref(&actif), true));
+    assert!(!demander_arret(), "lien actif : fermeture refusée");
+    assert!(essai(&[lien(maintenant - jour, None, &fichier)], true), "sans limite, récent");
+    // ce qui ne marche plus, ou est oublié, ne retient rien
+    assert!(!essai(&[lien(maintenant - 31 * jour, None, &fichier)], true), "sans limite, oublié");
+    assert!(!essai(&[lien(maintenant, Some(maintenant + jour), &d.join("parti.png"))], true), "fichier disparu");
+    assert!(!essai(std::slice::from_ref(&actif), false), "pas d'adresse publique");
+    assert!(essai(&[actif], true) && !demander_arret());
+    // expiré sans que personne n'ait rien enregistré, puis arrêté à la main
+    assert!(!lien(maintenant - jour, Some(maintenant - 1), &fichier).retient());
+    assert!(!essai(&[], true));
+    assert!(demander_arret(), "lien fini : fermeture acceptée");
+    let _ = std::fs::remove_dir_all(d);
+}

@@ -4,7 +4,8 @@
 //!   les compteurs de téléchargements dans `compteurs.json` (écrit par le serveur seulement).
 //! - Il survit à une mise à jour faite depuis Files et tourne alors depuis `Files.exe.old` (le
 //!   relancer changerait l'adresse des liens déjà donnés) : le socle laisse ce fichier et prend un
-//!   autre nom. Copper, lui, le ferme (sauf pendant un envoi) et le relance : l'adresse change.
+//!   autre nom. Copper, lui, le fermerait : tant qu'un lien marche, le serveur se dit occupé et
+//!   Copper remet la mise à jour à plus tard (voir `Share::retient`).
 //! - Le serveur est un processus à part, sans fenêtre : `Explorateur.exe --partage`. Il écoute sur
 //!   127.0.0.1 seulement (aucune demande du pare-feu) et ouvre un **tunnel Cloudflare rapide**
 //!   (`cloudflared`, téléchargé à la demande, connexions sortantes seulement) qui donne une adresse
@@ -71,9 +72,18 @@ pub struct Share {
     pub password: Option<String>,
 }
 
+/// 30 jours, comme la plus longue durée proposée.
+const RETENUE_MAX: i64 = 30 * 24 * 3600;
+
 impl Share {
     pub fn active(&self) -> bool {
         self.expires.is_none_or(|e| e > now())
+    }
+    /// Ce lien marche et retient une mise à jour qui changerait son adresse. Un lien sans limite ne
+    /// la retient que `RETENUE_MAX` : oublié, il bloquerait Files pour toujours. Un lien dont tous
+    /// les fichiers ont disparu n'a plus rien à perdre.
+    pub fn retient(&self) -> bool {
+        self.active() && (self.expires.is_some() || now() < self.created + RETENUE_MAX) && self.paths.iter().any(|p| p.exists())
     }
     pub fn set_password(&mut self, pw: &str) {
         self.password = (!pw.is_empty()).then(|| sha256_hex(format!("{}|{pw}", self.token).as_bytes()));
@@ -552,14 +562,31 @@ pub fn wait_url(dir: &Path) -> Result<String, String> {
     Err(tr!("le tunnel ne répond pas (connexion Internet ?)").into())
 }
 
+/// Se dit occupé tant qu'un lien marche (`tunnel` : l'adresse publique répond ; sans elle, il n'y a
+/// aucune adresse à préserver), et se libère dès qu'il n'y en a plus.
+pub fn retenir(dir: &Path, tunnel: bool, occupe: &mut Option<crate::occupe::Occupe>) {
+    let garde = tunnel && load(dir).iter().any(Share::retient);
+    if garde != occupe.is_some() {
+        *occupe = garde.then(crate::occupe::Occupe::nouveau);
+    }
+}
+
+/// Copper demande la fermeture. Faux : refusée, un lien marche ou un envoi vient de commencer.
+pub fn demander_arret() -> bool {
+    let accepte = !crate::occupe::en_cours();
+    if accepte {
+        ARRET.store(true, SeqCst);
+    }
+    accepte
+}
+
 /// `Explorateur.exe --partage` : sert les liens tant qu'il en reste de valables, puis s'arrête.
 pub fn run_background() {
     let boucle = std::thread::current();
     socle::copper::ecouter(move || {
-        if crate::occupe::en_cours() {
-            return; // un envoi vient de commencer : Copper remet sa mise à jour à plus tard
+        if !demander_arret() {
+            return; // Copper remet sa mise à jour à plus tard
         }
-        ARRET.store(true, SeqCst);
         boucle.unpark();
         // La boucle ferme le tunnel et sort. Seul le téléchargement du tunnel peut la retenir (il
         // reprendra au prochain lancement).
@@ -586,6 +613,7 @@ pub fn run_background() {
     let d2 = dir.clone();
     std::thread::spawn(move || serve(listener, d2));
     let mut tunnel: Option<std::process::Child> = None;
+    let mut occupe = None;
     while !ARRET.load(SeqCst) {
         if load(&dir).iter().all(|s| !s.active()) {
             break;
@@ -593,6 +621,8 @@ pub fn run_background() {
         socle::i18n::set(&crate::app::Settings::load().langue);
         let alive = tunnel.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
         if !alive {
+            tunnel = None;
+            retenir(&dir, false, &mut occupe);
             st.url.clear();
             set_state(&dir, &st);
             if install_cloudflared(&dir).is_ok() {
@@ -603,6 +633,7 @@ pub fn run_background() {
                 }
             }
         }
+        retenir(&dir, tunnel.is_some(), &mut occupe);
         if !ARRET.load(SeqCst) {
             std::thread::park_timeout(Duration::from_secs(15));
         }
