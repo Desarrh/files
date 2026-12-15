@@ -3559,14 +3559,16 @@ fn fausse_version() -> socle::update::Release {
     socle::update::Release { version: "9.9.9".into(), tag: "v9.9.9".into(), url: String::new(), page: "https://github.com/Desarrh/files/releases/tag/v9.9.9".into(), notes: String::new(), sha256: String::new() }
 }
 
-const RAISON: &str = "impossible de renommer l'exe : Accès refusé. (os error 5)";
+fn raison() -> socle::update::Erreur {
+    socle::update::Erreur::DossierProtege(r"C:\Program Files\Un dossier\Files".into())
+}
 
 /// Mise à jour : le bouton est toujours visible, l'avancement aussi ; un échec reste affiché en
 /// entier, avec sa raison et deux sorties.
 #[test]
 fn maj_jamais_silencieuse() {
-    use crate::app::{Action, UpdateMsg};
-    use crate::maj::Maj;
+    use crate::app::{Action, UPDATER};
+    use socle::update::{Etape, Etat};
     unsafe { std::env::set_var("SOCLE_TEST", "1") };
     let d = tmpdir("maj");
     std::fs::write(d.join("a.txt"), b"x").unwrap();
@@ -3600,26 +3602,22 @@ fn maj_jamais_silencieuse() {
             let b = places(&ctx, "installer")[0];
             assert!(dedans(b) && b.width() > 60.0, "bouton {b:?}, texte {texte}");
             // clic : l'avancement apparaît
-            app.actions.push(Action::InstallUpdate);
+            // (en mode test, le socle ne télécharge rien)
+            app.installation.montrer(&UPDATER, &fausse_version(), Etat::EnCours { etape: Etape::Telechargement, part: 0.42 });
             image(&mut app);
-            assert!(matches!(app.maj, Some(Maj::EnCours(_))) && dedans(places(&ctx, "maj")[0]));
+            assert!(dedans(places(&ctx, "maj")[0]) && places(&ctx, "installer").is_empty(), "avancement à la place du bouton");
             // échec : le message reste, bien après les 5 s d'un message passager
-            app.update_tx.send(UpdateMsg::Installed(Err(RAISON.into()))).unwrap();
+            app.installation.montrer(&UPDATER, &fausse_version(), Etat::Echec(raison()));
+            let raison = raison().to_string();
             for _ in 0..3 {
                 let formes = image(&mut app);
                 let r = places(&ctx, "maj")[0];
                 assert!(dedans(r), "bandeau {r:?}, texte {texte}");
-                for t in [RAISON, "Réessayer", "Télécharger à la main"] {
+                for t in [raison.as_str(), "Réessayer", "Télécharger à la main"] {
                     assert!(centre_texte(&formes, t).is_some_and(|c| r.contains(c)), "« {t} » absent, texte {texte}");
                 }
-                assert!(matches!(app.maj, Some(Maj::Echec(_))));
+                assert!(matches!(app.installation.etat(), Etat::Echec(_)));
             }
-            app.actions.push(Action::PageMaj);
-            app.apply_actions();
-            assert_eq!(std::mem::take(&mut app.lances), [crate::viewer::Lancement::Windows("https://github.com/Desarrh/files/releases/tag/v9.9.9".into())]);
-            app.actions.push(Action::InstallUpdate);
-            app.apply_actions();
-            assert!(matches!(app.maj, Some(Maj::EnCours(_))), "« Réessayer » relance");
         }
     }
     let _ = std::fs::remove_dir_all(d);
@@ -3640,11 +3638,13 @@ fn capture_menus() {
         capture_png(&outdir.join(format!("{vue}-{w}-{}.png", (texte * 100.0) as u32)), s, w, h, move |app, n| {
             if n == 3 && ["encours", "echec", "dispo"].contains(&vue) {
                 app.update = Some(fausse_version());
-                app.maj = match vue {
-                    "encours" => Some(crate::maj::Maj::EnCours(std::sync::Arc::new(42.into()))),
-                    "echec" => Some(crate::maj::Maj::Echec(RAISON.into())),
-                    _ => None,
+                use socle::update::{Etape, Etat};
+                let etat = match vue {
+                    "encours" => Etat::EnCours { etape: Etape::Telechargement, part: 0.42 },
+                    "echec" => Etat::Echec(raison()),
+                    _ => Etat::Repos,
                 };
+                app.installation.montrer(&crate::app::UPDATER, &fausse_version(), etat);
             }
             let c = match vue {
                 "fichier" => places(&app.ctx, "ligne").last().map(|r| r.left_center() + egui::vec2(70.0, 0.0)),
@@ -3656,6 +3656,53 @@ fn capture_menus() {
             let clic = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
             *CAPTURE_EVENTS.lock().unwrap() = match n { 4 => vec![egui::Event::PointerMoved(pos)], 5 => vec![clic(true)], 6 => vec![clic(false)], _ => vec![] };
         }, |a| !a.tab().loading);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Fond « Windows » net (le vrai fond d'écran, lecture seule) dans toutes les vues, clair et sombre,
+/// et les autres fonds. `CAPTURE_DIR=… cargo test capture_fond_net -- --ignored`
+#[test]
+#[ignore]
+fn capture_fond_net() {
+    use crate::app::Action;
+    use socle::theme::fond::{Fond, Source};
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()));
+    let d = jeu_doublons("Mes fichiers");
+    let vues = [("liste", 60), ("grille", 60), ("carte", 60), ("doublons", 60), ("dev", 60), ("double", 60), ("menu", 60), ("liste2", 1700)];
+    for sombre in [true, false] {
+        for (vue, x) in vues {
+            if vue == "dev" {
+                git_t(&d, &["init", "-q"]);
+            }
+            for (nom, source) in [("windows", Source::FondWindows), ("uni", Source::Uni), ("image", Source::Image { chemin: r"C:\Dev\suite\demo\fond.jpg".into() }), ("dossier", Source::Dossier { chemin: r"C:\Dev\suite\demo".into(), minutes: 30 })] {
+                if nom != "windows" && vue != "liste" {
+                    continue;
+                }
+                let mut s = crate::app::Settings { tabs: vec![d.join("Photos").join("2026"), d.clone(), d.join("Documents")], dark: Some(sombre), grid: vue == "grille", space_map: vue == "carte", dev: vue == "dev", global_index: false, auto_update: false, ..Default::default() };
+                if vue != "grille" && vue != "liste" && vue != "liste2" {
+                    s.active = 1;
+                }
+                s.apparence.fond = Some(Fond { source, ..Default::default() });
+                let (d, debut) = (d.clone(), std::time::Instant::now());
+                capture_png(&outdir.join(format!("{vue}-{nom}-{}.png", if sombre { "sombre" } else { "clair" })), s, 1280, 760, move |app, n| {
+                    app.hab.set_origine(Some((x, 120)));
+                    if n == 2 {
+                        match vue {
+                            "doublons" => app.actions.push(Action::Doublons(d.clone())),
+                            "double" => app.split_other = Some(0),
+                            "liste" | "liste2" | "grille" => app.actions.push(Action::SelectOnly(d.join(r"Photos\2026\plage.png"))),
+                            _ => {}
+                        }
+                    }
+                    if vue == "menu" && (5..8).contains(&n) {
+                        let pos = places(&app.ctx, "ligne")[2].left_center() + egui::vec2(80.0, 0.0);
+                        let clic = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+                        *CAPTURE_EVENTS.lock().unwrap() = match n { 5 => vec![egui::Event::PointerMoved(pos)], 6 => vec![clic(true)], _ => vec![clic(false)] };
+                    }
+                }, move |a| debut.elapsed().as_secs_f32() > 2.5 && (nom == "uni" || a.hab.avec_image()) && a.sizes.pending_count() == 0 && a.doublons.as_ref().is_none_or(|x| x.finie()) && (vue != "dev" || a.repo.as_ref().is_some_and(|r| !r.changes.is_empty())));
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(d);
 }

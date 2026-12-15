@@ -406,13 +406,10 @@ pub enum Action {
     Convert(String, Vec<PathBuf>),
     CheckUpdate,
     InstallUpdate,
-    /// Page de la nouvelle version (téléchargement à la main).
-    PageMaj,
 }
 
 pub enum UpdateMsg {
     Checked { manual: bool, res: Result<Option<socle::update::Release>, String> },
-    Installed(Result<(), String>),
 }
 
 /// État de la palette « Aller à » (Ctrl+P).
@@ -562,9 +559,9 @@ pub struct App {
     /// Mise à jour disponible (bandeau dans la barre d'état).
     pub update: Option<socle::update::Release>,
     pub update_busy: Option<&'static str>,
-    /// Installation en cours ou ratée (bandeau).
-    pub maj: Option<crate::maj::Maj>,
-    pub update_tx: Sender<UpdateMsg>,
+    /// Installation d'une mise à jour, montrée par le bandeau du socle.
+    pub installation: socle::update::Installation,
+    update_tx: Sender<UpdateMsg>,
     update_rx: Receiver<UpdateMsg>,
     /// Dossiers demandés par une autre instance (boîte aux lettres).
     inbox_rx: Receiver<String>,
@@ -788,7 +785,7 @@ impl App {
             recents_loaded_at: Instant::now(),
             update: None,
             update_busy: None,
-            maj: None,
+            installation: Default::default(),
             update_tx: utx,
             update_rx: urx,
             inbox_rx,
@@ -2817,8 +2814,12 @@ impl App {
             }
             Action::NativeMenu(v) => self.native_menu = Some(v),
             Action::CheckUpdate => self.start_update_check(true),
-            Action::InstallUpdate => self.maj_installer(),
-            Action::PageMaj => self.maj_page(),
+            Action::InstallUpdate => {
+                if let Some(r) = &self.update {
+                    let ctx = self.ctx.clone();
+                    self.installation.lancer(&UPDATER, r, move || ctx.request_repaint());
+                }
+            }
             Action::OpenInViewer(mut v) => {
                 // (sélection mêlée : seulement ce que Viewer sait lire)
                 v.retain(|p| p.is_file() && p.extension().is_some_and(|e| crate::viewer::handles(&e.to_string_lossy().to_lowercase())));
@@ -2923,12 +2924,6 @@ impl App {
                     Err(e) if manual => self.toast(tr!("Vérification impossible : {e}", e = e), true),
                     _ => {}
                 },
-                UpdateMsg::Installed(Ok(())) => {
-                    // La nouvelle version est lancée : on enregistre et on s'arrête.
-                    self.flush_settings(None);
-                    std::process::exit(0);
-                }
-                UpdateMsg::Installed(Err(e)) => self.maj = Some(crate::maj::Maj::Echec(e)),
             }
         }
     }

@@ -14,7 +14,6 @@ mod extras;
 mod fsx;
 mod git;
 mod index;
-mod maj;
 mod mesure;
 mod ops;
 mod partage;
@@ -286,6 +285,7 @@ impl ApplicationHandler<UserEvent> for Runner {
                 if let Ok(h) = window.window_handle() {
                     if let RawWindowHandle::Win32(w) = h.as_raw() {
                         app.hwnd = w.hwnd.get();
+                        app.hab.set_fenetre(app.hwnd);
                         coffre::veille::surveiller(app.hwnd);
                     }
                 }
@@ -318,6 +318,8 @@ impl ApplicationHandler<UserEvent> for Runner {
                 el.exit();
             }
             WindowEvent::RedrawRequested => self.paint(),
+            // fond « Windows » : le fond d'écran reste à sa place quand la fenêtre bouge
+            WindowEvent::Moved(_) if self.app.as_ref().is_some_and(|a| a.hab.suit_le_bureau()) => gfx.window.request_redraw(),
             _ => {
                 if resp.repaint {
                     gfx.window.request_redraw();
@@ -395,9 +397,6 @@ fn main() {
         return;
     }
     socle::update::cleanup_old(); // (ne supprime rien pendant l'essai)
-    if let Ok(exe) = std::env::current_exe() {
-        maj::nettoyer(&exe);
-    }
     // Relancé par une mise à jour : l'ancienne instance est en train de se fermer.
     // Relancé par une mise à jour : le socle ≥ 0.1.4 gère l'ancienne instance qui se ferme.
     let after_update = socle::update::is_after_update();

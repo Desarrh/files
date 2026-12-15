@@ -134,6 +134,12 @@ impl App {
         ui.painter().rect(r, CornerRadius::same(rayon as u8), c.fill, c.stroke, StrokeKind::Inside);
     }
 
+    /// Accent pour du texte : rapproché de la couleur du texte, l'accent tiré d'un fond d'écran étant
+    /// souvent trop pâle pour se lire sur du verre clair.
+    pub fn accent_texte(&self) -> Color32 {
+        blend(self.pal.accent, self.pal.text, if self.hab.sombre() { 0.15 } else { 0.5 })
+    }
+
     /// Texte posé sur le rouge du thème (clair en thème sombre, foncé en thème clair).
     pub fn sur_rouge(&self) -> Color32 {
         if self.hab.sombre() { Color32::from_rgb(0x2A, 0x10, 0x10) } else { Color32::WHITE }
@@ -303,9 +309,8 @@ impl App {
                         let w = (text_w + 68.0).clamp(100.0, 260.0);
                         let (rect, r) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
                         let hovered = r.hovered();
-                        if active {
-                            self.verre_r(ui, rect, 12.0);
-                        }
+                        // (tous sur du verre : le fond « Windows » est net, un nom posé dessus serait illisible)
+                        self.verre_r(ui, rect, 12.0);
                         let fill = if active { voile } else if hovered { p.hover_bg } else { Color32::TRANSPARENT };
                         ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
                         let ic = if crate::recents::is_recents(&t.path) { Icon::Clock } else { Icon::Folder };
@@ -341,8 +346,8 @@ impl App {
                         }
                         r.on_hover_text(t.path.display().to_string());
                     }
-                    // « + » posé sur le fond comme les onglets inactifs
-                    let (r, resp) = ui.allocate_exact_size(vec2(32.0, 36.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    self.verre_r(ui, r, 12.0);
                     if resp.hovered() {
                         ui.painter().rect_filled(r, CornerRadius::same(12), p.hover_bg);
                     }
@@ -756,7 +761,7 @@ impl App {
                 if last {
                     ui.painter().rect_filled(r, CornerRadius::same(8), p.accent.gamma_multiply(if b.hovered() { 0.22 } else { 0.14 }));
                 }
-                paint_text_left(ui, r.translate(vec2(0.0, centrage_lettres(ui, police(k)))), r.left() + marge, &name, police(k), if last { p.accent } else { p.text }, w - 2.0 * marge + 0.5);
+                paint_text_left(ui, r.translate(vec2(0.0, centrage_lettres(ui, police(k)))), r.left() + marge, &name, police(k), if last { self.accent_texte() } else { p.text }, w - 2.0 * marge + 0.5);
                 let b = if w < voulu { b.on_hover_text(path.display().to_string()) } else { b };
                 #[cfg(test)]
                 crate::tests::noter(ui, if last { "courant" } else { "parent" }, r);
@@ -804,10 +809,10 @@ impl App {
                     // (à droite, donc posé avant le texte de gauche : jamais poussé hors de la barre)
                     if let Some(busy) = self.update_busy {
                         ui.label(RichText::new(busy).color(p.muted).size(12.0));
-                    } else if let (Some(r), None) = (&self.update, &self.maj) {
+                    } else if let (Some(r), None) = (&self.update, (self.installation.etat() != socle::update::Etat::Repos).then_some(())) {
                         let large = ui.available_width() > 560.0 * self.hab.apparence.taille_texte.max(1.0);
                         if large && ui.add(egui::Button::new(RichText::new(tr!("nouveautés")).size(12.0).underline()).frame(false)).clicked() {
-                            self.actions.push(Action::PageMaj);
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&r.page));
                         }
                         let dispo = if large { tr!(socle::i18n::txt::MAJ_DISPO, v = r.tag) } else { r.tag.clone() };
                         let txt = format!("⬆ {dispo} — {}", tr!(socle::i18n::txt::INSTALLER));
@@ -861,6 +866,25 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// Avancement ou échec d'une mise à jour, au-dessus de la barre du bas, dans toutes les vues.
+    fn draw_maj(&mut self, ui: &mut Ui) {
+        if self.installation.etat() == socle::update::Etat::Repos {
+            return;
+        }
+        let marge = Frame::NONE.outer_margin(Margin::symmetric(10, 4));
+        let finie = egui::Panel::bottom("maj").show_separator_line(false).resizable(false).frame(marge).show(ui, |ui| {
+            let finie = socle::ui::maj::bandeau(ui, &self.pal, &self.installation);
+            #[cfg(test)]
+            crate::tests::noter(ui, "maj", ui.min_rect());
+            finie
+        });
+        if finie.inner && !cfg!(test) {
+            // La nouvelle version tourne : on enregistre et on s'arrête.
+            self.flush_settings(None);
+            std::process::exit(0);
+        }
     }
 
     // ---------- Fichiers ----------
@@ -1426,11 +1450,11 @@ impl App {
                 }
             }
             ui.separator();
-            if !multi && ui.button(RichText::new(tr!("Renommer   F2")).color(p.accent)).clicked() {
+            if !multi && ui.button(RichText::new(tr!("Renommer   F2")).color(self.accent_texte())).clicked() {
                 acts.push(Action::StartRename(e.path.clone()));
                 ui.close();
             }
-            if multi && ui.button(RichText::new(tr!("Renommer en lot…   F2")).color(p.accent)).clicked() {
+            if multi && ui.button(RichText::new(tr!("Renommer en lot…   F2")).color(self.accent_texte())).clicked() {
                 acts.push(Action::OpenBatchRename);
                 ui.close();
             }

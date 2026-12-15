@@ -355,7 +355,7 @@ impl App {
                 let y = if t.nested { 1.5 } else { 3.0 };
                 painter.galley(pos2(t.rect.left() + 5.0, t.rect.top() + y), g, text_col);
                 if !t.nested && h >= 32.0 {
-                    painter.text(pos2(t.rect.left() + 5.0, t.rect.top() + 18.0), Align2::LEFT_TOP, fsx::human_size(t.size), FontId::proportional(11.0), p.muted);
+                    painter.text(pos2(t.rect.left() + 5.0, t.rect.top() + 18.0), Align2::LEFT_TOP, fsx::human_size(t.size), FontId::proportional(11.0), blend(text_col, fill, 0.15));
                 }
             }
         }

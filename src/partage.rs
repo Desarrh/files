@@ -2,6 +2,8 @@
 //!
 //! - Les liens sont gardés dans `%LOCALAPPDATA%\Explorateur\partage\liens.json` (écrit par l'interface) ;
 //!   les compteurs de téléchargements dans `compteurs.json` (écrit par le serveur seulement).
+//! - Il survit à une mise à jour et tourne alors depuis `Files.exe.old` (le relancer changerait
+//!   l'adresse des liens déjà donnés) : le socle (≥ 0.6.1) laisse ce fichier et prend un autre nom.
 //! - Le serveur est un processus à part, sans fenêtre : `Explorateur.exe --partage`. Il écoute sur
 //!   127.0.0.1 seulement (aucune demande du pare-feu) et ouvre un **tunnel Cloudflare rapide**
 //!   (`cloudflared`, téléchargé à la demande, connexions sortantes seulement) qui donne une adresse
