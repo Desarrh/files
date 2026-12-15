@@ -3459,3 +3459,203 @@ fn capture_doublons() {
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Centre du premier texte affiché égal à `t`.
+fn centre_texte(formes: &[egui::epaint::ClippedShape], t: &str) -> Option<egui::Pos2> {
+    fn chercher(s: &egui::Shape, t: &str) -> Option<egui::Pos2> {
+        match s {
+            egui::Shape::Text(x) if x.galley.text() == t => Some(x.visual_bounding_rect().center()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| chercher(s, t)),
+            _ => None,
+        }
+    }
+    formes.iter().find_map(|f| chercher(&f.shape, t))
+}
+
+/// Menus (fichier, dossier, fond, barre latérale, « … ») : aucune zone de défilement, en entier
+/// dans une fenêtre normale, et même taille dans une petite fenêtre, sous-menu ouvert ou non.
+#[test]
+fn menus_taille_fixe_sans_defilement() {
+    use egui::containers::scroll_area::State;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let d = tmpdir("menus");
+    std::fs::create_dir(d.join("dossier")).unwrap();
+    std::fs::write(d.join("note.md"), b"x").unwrap();
+    for texte in [1.0f32, 1.3] {
+        // (nom du menu, sous-menu à ouvrir) → taille vue dans la première fenêtre
+        let mut tailles: std::collections::HashMap<&str, egui::Vec2> = Default::default();
+        for h in [1000.0f32, crate::MIN_H] {
+            for (menu, sous) in [("fichier", "Couleur"), ("dossier", "Couleur"), ("plus", ""), ("fond", ""), ("cote", "Couleur")] {
+                let ctx = egui::Context::default();
+                let mut s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, preview: false, ..Default::default() };
+                s.apparence.taille_texte = texte;
+                let mut app = crate::app::App::new(&ctx, s);
+                app.viewer = Some(PathBuf::from(r"C:\faux\Viewer.exe"));
+                tourner(&ctx, &mut app, |a| a.tab().view.len() == 2);
+                let ecran = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, h));
+                let t = std::cell::Cell::new(100.0);
+                let mut image = |ev: Vec<egui::Event>| {
+                    t.set(t.get() + 0.2);
+                    ctx.data_mut(|d| d.remove::<Vec<(&'static str, egui::Rect)>>(egui::Id::new("test.places")));
+                    let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(ecran), focused: true, time: Some(t.get()), events: ev, ..Default::default() }, |ui| {
+                        app.tick();
+                        app.draw(ui);
+                        app.apply_actions();
+                    });
+                    o.textures_delta.clear();
+                    (o.shapes, ctx.data(|d| d.count::<State>()))
+                };
+                for _ in 0..4 {
+                    image(vec![]);
+                }
+                let (formes, defilements) = image(vec![]);
+                let cible = match menu {
+                    "fichier" => centre_texte(&formes, "note.md").unwrap(),
+                    "dossier" => centre_texte(&formes, "dossier").unwrap(),
+                    "plus" => places(&ctx, "plus")[0].center(),
+                    "fond" => egui::pos2(700.0, h - 80.0),
+                    _ => centre_texte(&formes, "Téléchargements").unwrap(),
+                };
+                let button = if menu == "plus" { egui::PointerButton::Primary } else { egui::PointerButton::Secondary };
+                let clic = |pressed| egui::Event::PointerButton { pos: cible, button, pressed, modifiers: egui::Modifiers::NONE };
+                image(vec![egui::Event::PointerMoved(cible)]);
+                image(vec![clic(true)]);
+                image(vec![clic(false)]);
+                for _ in 0..3 {
+                    image(vec![]);
+                }
+                let (formes, n) = image(vec![]);
+                let cas = format!("menu {menu}, fenêtre de {h}, texte {texte}");
+                assert!(egui::Popup::is_any_open(&ctx), "{cas} : pas ouvert");
+                assert_eq!(n, defilements, "{cas} : zone de défilement");
+                let rect = |ctx: &egui::Context| places(ctx, "menu").first().copied();
+                if let Some(avant) = rect(&ctx) {
+                    let vu = *tailles.entry(menu).or_insert(avant.size());
+                    assert!((vu - avant.size()).length() < 0.6, "{cas} : {vu:?} puis {:?}", avant.size());
+                    assert!(avant.top() >= 0.0, "{cas} : le haut sort de la fenêtre");
+                    assert!(h < 900.0 || avant.bottom() <= h, "{cas} : {avant:?} ne tient pas");
+                }
+                // sous-menu : rien ne bouge
+                if let Some(c) = centre_texte(&formes, sous).filter(|c| ecran.contains(*c)) {
+                    let avant = rect(&ctx);
+                    image(vec![egui::Event::PointerMoved(c)]);
+                    for _ in 0..6 {
+                        image(vec![]);
+                    }
+                    let (formes, n) = image(vec![]);
+                    assert_eq!(n, defilements, "{cas} : défilement dans le sous-menu");
+                    assert_eq!(rect(&ctx), avant, "{cas} : le menu a bougé");
+                    assert!(centre_texte(&formes, "Aucune").is_some() || h < 900.0, "{cas} : sous-menu pas ouvert");
+                } else {
+                    assert!(sous.is_empty() || h < 900.0, "{cas} : « {sous} » introuvable");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+fn fausse_version() -> socle::update::Release {
+    socle::update::Release { version: "9.9.9".into(), tag: "v9.9.9".into(), url: String::new(), page: "https://github.com/Desarrh/files/releases/tag/v9.9.9".into(), notes: String::new(), sha256: String::new() }
+}
+
+const RAISON: &str = "impossible de renommer l'exe : Accès refusé. (os error 5)";
+
+/// Mise à jour : le bouton est toujours visible, l'avancement aussi ; un échec reste affiché en
+/// entier, avec sa raison et deux sorties.
+#[test]
+fn maj_jamais_silencieuse() {
+    use crate::app::{Action, UpdateMsg};
+    use crate::maj::Maj;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let d = tmpdir("maj");
+    std::fs::write(d.join("a.txt"), b"x").unwrap();
+    for texte in [1.0f32, 1.3] {
+        for dev in [false, true] {
+            let ctx = egui::Context::default();
+            let mut s = crate::app::Settings { tabs: vec![d.clone()], dev, global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+            s.apparence.taille_texte = texte;
+            let mut app = crate::app::App::new(&ctx, s);
+            tourner(&ctx, &mut app, |a| a.tab().view.len() == 1);
+            app.update = Some(fausse_version());
+            // le pire cas : sélection et long message dans la barre du bas
+            app.actions.push(Action::SelectOnly(d.join("a.txt")));
+            app.toast("un très long message ".repeat(20), true);
+            let image = |app: &mut crate::app::App| {
+                let mut formes = Vec::new();
+                for _ in 0..3 {
+                    ctx.data_mut(|d| d.remove::<Vec<(&'static str, egui::Rect)>>(egui::Id::new("test.places")));
+                    let mut o = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(crate::MIN_W, crate::MIN_H))), ..Default::default() }, |ui| {
+                        app.tick();
+                        app.draw(ui);
+                        app.apply_actions();
+                    });
+                    o.textures_delta.clear();
+                    formes = o.shapes;
+                }
+                formes
+            };
+            let dedans = |r: egui::Rect| r.left() >= 200.0 && r.right() <= crate::MIN_W && r.bottom() <= crate::MIN_H && r.top() > 100.0;
+            image(&mut app);
+            let b = places(&ctx, "installer")[0];
+            assert!(dedans(b) && b.width() > 60.0, "bouton {b:?}, texte {texte}");
+            // clic : l'avancement apparaît
+            app.actions.push(Action::InstallUpdate);
+            image(&mut app);
+            assert!(matches!(app.maj, Some(Maj::EnCours(_))) && dedans(places(&ctx, "maj")[0]));
+            // échec : le message reste, bien après les 5 s d'un message passager
+            app.update_tx.send(UpdateMsg::Installed(Err(RAISON.into()))).unwrap();
+            for _ in 0..3 {
+                let formes = image(&mut app);
+                let r = places(&ctx, "maj")[0];
+                assert!(dedans(r), "bandeau {r:?}, texte {texte}");
+                for t in [RAISON, "Réessayer", "Télécharger à la main"] {
+                    assert!(centre_texte(&formes, t).is_some_and(|c| r.contains(c)), "« {t} » absent, texte {texte}");
+                }
+                assert!(matches!(app.maj, Some(Maj::Echec(_))));
+            }
+            app.actions.push(Action::PageMaj);
+            app.apply_actions();
+            assert_eq!(std::mem::take(&mut app.lances), [crate::viewer::Lancement::Windows("https://github.com/Desarrh/files/releases/tag/v9.9.9".into())]);
+            app.actions.push(Action::InstallUpdate);
+            app.apply_actions();
+            assert!(matches!(app.maj, Some(Maj::EnCours(_))), "« Réessayer » relance");
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Captures des menus et du bandeau de mise à jour. `CAPTURE_DIR=… cargo test capture_menus -- --ignored`
+#[test]
+#[ignore]
+fn capture_menus() {
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()));
+    let d = tmpdir("captures");
+    std::fs::create_dir(d.join("Photos")).unwrap();
+    std::fs::write(d.join("note.md"), b"x").unwrap();
+    for (vue, w, h, texte) in [("fichier", 1280usize, 800usize, 1.0f32), ("fichier", 640, 480, 1.0), ("plus", 1280, 800, 1.0), ("plus", 640, 480, 1.0), ("fichier", 1280, 800, 1.3), ("encours", 640, 480, 1.0), ("echec", 640, 480, 1.0), ("echec", 640, 480, 1.3), ("echec", 1280, 800, 1.0), ("dispo", 640, 480, 1.3)] {
+        let mut s = crate::app::Settings { tabs: vec![d.clone()], dark: Some(true), global_index: false, auto_update: false, ..Default::default() };
+        s.apparence.taille_texte = texte;
+        s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
+        capture_png(&outdir.join(format!("{vue}-{w}-{}.png", (texte * 100.0) as u32)), s, w, h, move |app, n| {
+            if n == 3 && ["encours", "echec", "dispo"].contains(&vue) {
+                app.update = Some(fausse_version());
+                app.maj = match vue {
+                    "encours" => Some(crate::maj::Maj::EnCours(std::sync::Arc::new(42.into()))),
+                    "echec" => Some(crate::maj::Maj::Echec(RAISON.into())),
+                    _ => None,
+                };
+            }
+            let c = match vue {
+                "fichier" => places(&app.ctx, "ligne").last().map(|r| r.left_center() + egui::vec2(70.0, 0.0)),
+                "plus" => places(&app.ctx, "plus").last().map(|r| r.center()),
+                _ => None,
+            };
+            let Some(pos) = c.filter(|_| n >= 4) else { return };
+            let button = if vue == "plus" { egui::PointerButton::Primary } else { egui::PointerButton::Secondary };
+            let clic = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+            *CAPTURE_EVENTS.lock().unwrap() = match n { 4 => vec![egui::Event::PointerMoved(pos)], 5 => vec![clic(true)], 6 => vec![clic(false)], _ => vec![] };
+        }, |a| !a.tab().loading);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}

@@ -728,3 +728,13 @@ La Corbeille est désactivée sur ce PC : rien n’a été supprimé. = The Recy
 Chemin trop long pour la Corbeille : {chemin} = Path too long for the Recycle Bin: {chemin}
 Pas de Corbeille sur {disque} : rien n’a été supprimé. = No Recycle Bin on {disque}: nothing was deleted.
 La Corbeille de {disque} n’a plus que {reste} de libre, il en faut {besoin} : vide-la ou choisis moins de fichiers. Rien n’a été supprimé. = The Recycle Bin on {disque} only has {reste} left, {besoin} is needed: empty it or choose fewer files. Nothing was deleted.
+
+# --- Mise à jour ---
+la nouvelle version est installée, mais n’a pas pu démarrer ({e}). Ferme Files et rouvre-le. = the new version is installed but couldn't start ({e}). Close Files and open it again.
+Vérification du fichier reçu… = Checking the downloaded file…
+Installation de la mise à jour… = Installing the update…
+Files redémarre tout seul à la fin. Sur une connexion lente, cela peut prendre quelques minutes. = Files restarts by itself when done. On a slow connection this can take a few minutes.
+La mise à jour {version} n’a pas pu s’installer = Update {version} couldn't be installed
+Réessayer = Try again
+Télécharger à la main = Download manually
+Ouvre la page de la version dans le navigateur = Opens the release page in the browser

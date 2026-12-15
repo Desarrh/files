@@ -267,7 +267,7 @@ impl App {
         let mut acts = Vec::new();
         let mut garder_dossier: Option<PathBuf> = None;
         let mut refus = false;
-        egui::ScrollArea::vertical().id_salt("doublons").auto_shrink([false, false]).show_rows(ui, h, n, |ui, lignes| {
+        egui::ScrollArea::vertical().id_salt("doublons").auto_shrink([false, false]).min_scrolled_height(0.0).show_rows(ui, h, n, |ui, lignes| {
             for l in lignes {
                 let rang = d.lignes.partition_point(|&x| x as usize <= l) - 1;
                 let g = &mut d.groupes[d.ordre[rang] as usize];

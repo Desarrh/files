@@ -406,6 +406,8 @@ pub enum Action {
     Convert(String, Vec<PathBuf>),
     CheckUpdate,
     InstallUpdate,
+    /// Page de la nouvelle version (téléchargement à la main).
+    PageMaj,
 }
 
 pub enum UpdateMsg {
@@ -560,7 +562,9 @@ pub struct App {
     /// Mise à jour disponible (bandeau dans la barre d'état).
     pub update: Option<socle::update::Release>,
     pub update_busy: Option<&'static str>,
-    update_tx: Sender<UpdateMsg>,
+    /// Installation en cours ou ratée (bandeau).
+    pub maj: Option<crate::maj::Maj>,
+    pub update_tx: Sender<UpdateMsg>,
     update_rx: Receiver<UpdateMsg>,
     /// Dossiers demandés par une autre instance (boîte aux lettres).
     inbox_rx: Receiver<String>,
@@ -784,6 +788,7 @@ impl App {
             recents_loaded_at: Instant::now(),
             update: None,
             update_busy: None,
+            maj: None,
             update_tx: utx,
             update_rx: urx,
             inbox_rx,
@@ -2326,7 +2331,7 @@ impl App {
 
     /// Seul endroit qui lance une autre appli sur un fichier. Pas de boucle possible : Files ne
     /// lance rien quand il *reçoit* un fichier (il le montre dans son dossier).
-    fn lancer(&mut self, l: crate::viewer::Lancement) {
+    pub fn lancer(&mut self, l: crate::viewer::Lancement) {
         use crate::viewer::Lancement as L;
         if cfg!(test) {
             self.lances.push(l);
@@ -2812,17 +2817,8 @@ impl App {
             }
             Action::NativeMenu(v) => self.native_menu = Some(v),
             Action::CheckUpdate => self.start_update_check(true),
-            Action::InstallUpdate => {
-                if let Some(r) = self.update.clone() {
-                    self.update_busy = Some(tr!("Téléchargement de la mise à jour…"));
-                    let (tx, ctx) = (self.update_tx.clone(), self.ctx.clone());
-                    std::thread::spawn(move || {
-                        let res = UPDATER.install(&r, &|_| {}).and_then(|exe| socle::update::relaunch(&exe));
-                        let _ = tx.send(UpdateMsg::Installed(res));
-                        ctx.request_repaint();
-                    });
-                }
-            }
+            Action::InstallUpdate => self.maj_installer(),
+            Action::PageMaj => self.maj_page(),
             Action::OpenInViewer(mut v) => {
                 // (sélection mêlée : seulement ce que Viewer sait lire)
                 v.retain(|p| p.is_file() && p.extension().is_some_and(|e| crate::viewer::handles(&e.to_string_lossy().to_lowercase())));
@@ -2932,7 +2928,7 @@ impl App {
                     self.flush_settings(None);
                     std::process::exit(0);
                 }
-                UpdateMsg::Installed(Err(e)) => self.toast(tr!(socle::i18n::txt::MAJ_IMPOSSIBLE, e = e), true),
+                UpdateMsg::Installed(Err(e)) => self.maj = Some(crate::maj::Maj::Echec(e)),
             }
         }
     }

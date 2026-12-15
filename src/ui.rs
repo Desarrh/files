@@ -41,10 +41,14 @@ struct Repli {
     vues: bool,
 }
 
-/// Menu qui défile quand la fenêtre est trop basse pour le montrer en entier.
-fn menu_defilant(ui: &mut Ui, contenu: impl FnOnce(&mut Ui)) {
-    let h = ui.ctx().content_rect().height() - 40.0;
-    egui::ScrollArea::vertical().max_height(h).show(ui, contenu);
+/// Long menu : toujours en entier, jamais de défilement (demande de l'utilisateur). egui le remonte
+/// pour qu'il tienne dans la fenêtre ; dans une fenêtre trop basse, le bas dépasse. Interligne un
+/// peu serré, le même quelle que soit la fenêtre : sa taille ne change jamais.
+fn menu_fixe(ui: &mut Ui, contenu: impl FnOnce(&mut Ui)) {
+    ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
+    contenu(ui);
+    #[cfg(test)]
+    crate::tests::noter(ui, "menu", ui.min_rect());
 }
 
 impl App {
@@ -90,6 +94,7 @@ impl App {
                 egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                     self.verre_r(ui, ui.max_rect(), 16.0);
                     self.draw_status(ui);
+                    self.draw_maj(ui);
                     if doublons {
                         self.draw_doublons(ui);
                         return;
@@ -449,7 +454,7 @@ impl App {
         let more = icons::button(ui, Icon::More, 32.0, Look::tool(&p), tr!("Plus d’options"));
         #[cfg(test)]
         crate::tests::noter(ui, "plus", more.rect);
-        egui::Popup::menu(&more).show(|ui| menu_defilant(ui, |ui| {
+        egui::Popup::menu(&more).show(|ui| menu_fixe(ui, |ui| {
             ui.set_min_width(240.0);
             // boutons qui ne tiennent pas dans la barre (fenêtre étroite)
             if repli.vues && !self.s.dev {
@@ -796,6 +801,23 @@ impl App {
                         let ms = format!("{:.0} ms", t.load_ms.max(1.0));
                         ui.label(RichText::new(&ms).color(p.muted).size(12.0)).on_hover_text(tr!("ouvert en {ms} ms", ms = format!("{:.0}", t.load_ms.max(1.0))));
                     }
+                    // (à droite, donc posé avant le texte de gauche : jamais poussé hors de la barre)
+                    if let Some(busy) = self.update_busy {
+                        ui.label(RichText::new(busy).color(p.muted).size(12.0));
+                    } else if let (Some(r), None) = (&self.update, &self.maj) {
+                        let large = ui.available_width() > 560.0 * self.hab.apparence.taille_texte.max(1.0);
+                        if large && ui.add(egui::Button::new(RichText::new(tr!("nouveautés")).size(12.0).underline()).frame(false)).clicked() {
+                            self.actions.push(Action::PageMaj);
+                        }
+                        let dispo = if large { tr!(socle::i18n::txt::MAJ_DISPO, v = r.tag) } else { r.tag.clone() };
+                        let txt = format!("⬆ {dispo} — {}", tr!(socle::i18n::txt::INSTALLER));
+                        let b = ui.add(egui::Button::new(RichText::new(txt).color(p.on_accent).size(12.0)).fill(p.accent)).on_hover_text(tr!(socle::i18n::txt::MAJ_INFOBULLE));
+                        #[cfg(test)]
+                        crate::tests::noter(ui, "installer", b.rect);
+                        if b.clicked() {
+                            self.actions.push(Action::InstallUpdate);
+                        }
+                    }
                     if self.doublons.as_ref().is_some_and(|d| !d.visible) && ui.add(egui::Button::new(RichText::new(tr!("Doublons")).size(12.0).underline()).frame(false)).on_hover_text(tr!("Revenir à la recherche de doublons")).clicked() {
                         if let Some(d) = self.doublons.as_mut() {
                             d.visible = true;
@@ -831,21 +853,6 @@ impl App {
                         ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(format!("{label} {done}/{total} — {cur}")));
                         if ui.small_button(tr!("Annuler")).clicked() {
                             self.cancel_ops();
-                        }
-                    }
-                    if let Some(busy) = self.update_busy {
-                        ui.label(RichText::new(busy).color(p.muted).size(12.0));
-                    } else if let Some(r) = &self.update {
-                        let txt = format!("⬆ {} — {}", tr!(socle::i18n::txt::MAJ_DISPO, v = r.tag), tr!(socle::i18n::txt::INSTALLER));
-                        if ui
-                            .add(egui::Button::new(RichText::new(txt).color(p.on_accent).size(12.0)).fill(p.accent))
-                            .on_hover_text(tr!(socle::i18n::txt::MAJ_INFOBULLE))
-                            .clicked()
-                        {
-                            self.actions.push(Action::InstallUpdate);
-                        }
-                        if ui.add(egui::Button::new(RichText::new(tr!("nouveautés")).size(12.0).underline()).frame(false)).clicked() {
-                            let _ = open::that_detached(&r.page);
                         }
                     }
                     if let Some((msg, _, err)) = &self.toast {
@@ -1025,7 +1032,7 @@ impl App {
         let n = self.tabs[ai].view.len();
         let row_h = self.ligne(ui);
         let row_full = row_h + ui.spacing().item_spacing.y;
-        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("list", self.tabs[ai].id));
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.0).id_salt(("list", self.tabs[ai].id));
         if let Some(target) = self.tabs[ai].scroll_to.take() {
             let off = self.tabs[ai].scroll_offset;
             let vh = self.tabs[ai].view_h;
@@ -1160,7 +1167,7 @@ impl App {
         let n = self.tabs[ai].view.len();
         let rows = n.div_ceil(cols);
         let row_full = cell_h + ui.spacing().item_spacing.y;
-        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("grid", self.tabs[ai].id));
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(0.0).id_salt(("grid", self.tabs[ai].id));
         if let Some(target) = self.tabs[ai].scroll_to.take() {
             let row = target / cols;
             let off = self.tabs[ai].scroll_offset;
@@ -1335,7 +1342,7 @@ impl App {
             return;
         }
         let p = self.pal;
-        resp.context_menu(|ui| menu_defilant(ui, |ui| {
+        resp.context_menu(|ui| menu_fixe(ui, |ui| {
             ui.set_min_width(230.0);
             if ui.button(tr!("Ouvrir")).clicked() {
                 acts.push(Action::Open(e.path.clone()));

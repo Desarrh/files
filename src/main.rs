@@ -14,6 +14,7 @@ mod extras;
 mod fsx;
 mod git;
 mod index;
+mod maj;
 mod mesure;
 mod ops;
 mod partage;
@@ -394,6 +395,9 @@ fn main() {
         return;
     }
     socle::update::cleanup_old(); // (ne supprime rien pendant l'essai)
+    if let Ok(exe) = std::env::current_exe() {
+        maj::nettoyer(&exe);
+    }
     // Relancé par une mise à jour : l'ancienne instance est en train de se fermer.
     // Relancé par une mise à jour : le socle ≥ 0.1.4 gère l'ancienne instance qui se ferme.
     let after_update = socle::update::is_after_update();
