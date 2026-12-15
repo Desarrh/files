@@ -4020,3 +4020,12 @@ fn dossiers_de_test_temporaires() {
         assert!(d.starts_with(&t), "{}", d.display());
     }
 }
+
+/// Limite de l'API GitHub atteinte : ni sa réponse brute ni l'adresse IP n'arrivent à l'écran.
+#[test]
+fn limite_github_sans_adresse_ip() {
+    let brut = r#"{"message":"API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit.)","documentation_url":"https://docs.github.com/rest"}"#;
+    for e in [crate::synchro::parse_release(brut.as_bytes()).unwrap_err(), crate::partage::parse_cloudflared_release(&serde_json::from_str(brut).unwrap()).unwrap_err()] {
+        assert!(!e.contains("203.0.113.7") && !e.contains("rate limit"), "{e}");
+    }
+}
