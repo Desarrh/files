@@ -946,7 +946,7 @@ mod tests {
     fn coffre_parametres_reels() {
         // les vrais paramètres Argon2id sont acceptés par la crate (sans les calculer ici)
         assert!(argon2::Params::new(KDF.m_kib, KDF.t, KDF.p, Some(CLE)).is_ok());
-        assert!(KDF.m_kib >= 64 * 1024 && KDF.t >= 3);
+        const { assert!(KDF.m_kib >= 64 * 1024 && KDF.t >= 3) };
     }
 
     /// Une écriture en arrière-plan plus ancienne ne remet jamais l'ancien mot de passe, quel que

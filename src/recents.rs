@@ -91,7 +91,7 @@ impl Live {
             m.insert(p.clone(), SystemTime::now());
             if m.len() > LIVE_MAX {
                 let mut v: Vec<(PathBuf, SystemTime)> = m.drain().collect();
-                v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                v.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
                 v.truncate(LIVE_MAX * 2 / 3);
                 m.extend(v);
             }
@@ -146,7 +146,7 @@ pub fn collect(index: Option<&RwLock<crate::index::Data>>, live: Option<&Mutex<H
             e
         })
         .collect();
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.sort_by_key(|a| std::cmp::Reverse(a.modified));
     out.truncate(limit);
     out
 }

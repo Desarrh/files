@@ -62,7 +62,7 @@ fn children_of(dir: &Path, sizes: &HashMap<PathBuf, u64>, depth: usize, budget: 
         })
         .collect();
     let total: u64 = v.iter().map(|n| n.size).sum();
-    v.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+    v.sort_unstable_by_key(|a| std::cmp::Reverse(a.size));
     // Petits éléments regroupés : moins de 0,2 % du dossier, ou au-delà de MAX_CHILDREN.
     let keep = v.iter().take(MAX_CHILDREN).take_while(|n| n.size > 0 && n.size * 500 >= total).count();
     if v.len() > keep {

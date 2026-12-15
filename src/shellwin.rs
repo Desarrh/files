@@ -1028,7 +1028,7 @@ mod banc_verbes {
     fn command(path: &Path, verb: &str) -> String {
         let pidl = parse(path).unwrap();
         let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-        let parent: IShellFolder = unsafe { SHBindToParent(pidl.0, Some(&mut child as *mut _ as *mut *mut ITEMIDLIST)) }.unwrap();
+        let parent: IShellFolder = unsafe { SHBindToParent(pidl.0, Some(&mut child as *mut _)) }.unwrap();
         let qa: IQueryAssociations = unsafe { parent.GetUIObjectOf(HWND::default(), &[child as *const _], None) }.unwrap();
         let mut buf = vec![0u16; 1024];
         let mut n = buf.len() as u32;

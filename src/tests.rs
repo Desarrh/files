@@ -58,10 +58,7 @@ fn run_op(op: crate::ops::Op) -> (Vec<String>, Option<crate::ops::Undo>) {
     let ops = crate::ops::Ops::new(&ctx);
     ops.submit(op);
     loop {
-        match ops.rx.recv_timeout(std::time::Duration::from_secs(20)).expect("opération trop longue") {
-            crate::ops::OpEvent::Finished { errors, undo, .. } => return (errors, undo),
-            _ => {}
-        }
+        if let crate::ops::OpEvent::Finished { errors, undo, .. } = ops.rx.recv_timeout(std::time::Duration::from_secs(20)).expect("opération trop longue") { return (errors, undo) }
     }
 }
 
@@ -621,7 +618,7 @@ fn recents_surveillance_en_direct() {
     std::fs::create_dir_all(d.join("Captures")).unwrap();
     std::fs::create_dir_all(d.join(".cache")).unwrap();
     // Surveillance d'un dossier de test (jamais des vrais disques dans un test).
-    let live = crate::recents::Live::start(&[d.clone()]);
+    let live = crate::recents::Live::start(std::slice::from_ref(&d));
     std::thread::sleep(std::time::Duration::from_millis(200));
     std::fs::write(d.join("Captures").join("partie 1.png"), b"x").unwrap();
     std::fs::write(d.join(".cache").join("bruit.bin"), b"x").unwrap();
@@ -658,7 +655,7 @@ fn capture_recents() {
         std::fs::write(&p, vec![0u8; 1200 * (mins as usize + 1)]).unwrap();
         set_age(&p, mins);
     }
-    let live = crate::recents::Live::start(&[d.clone()]);
+    let live = crate::recents::Live::start(std::slice::from_ref(&d));
     for f in ["Vidéos/Exports/montage v3 final.mp4", "Images/Captures/Capture 2026-11-20 191502.png"] {
         let p = d.join(f.replace('/', "\\"));
         std::fs::write(&p, b"maj").unwrap();
@@ -1897,7 +1894,7 @@ fn capture_habillage() {
                 let _ = std::fs::write(&modifie, b);
             }
         },
-        |app| app.hab.avec_image() && app.tab().marks.len() > 0 && app.tab().view.len() >= 12,
+        |app| app.hab.avec_image() && !app.tab().marks.is_empty() && app.tab().view.len() >= 12,
     );
     let _ = std::fs::remove_dir_all(racine);
 }

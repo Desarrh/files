@@ -60,3 +60,14 @@ strip = true
 
 [build-dependencies]
 winresource = "0.1.34"
+
+# Remarques de style écartées : « if » imbriqués gardés pour leurs commentaires, listes de doc
+# alignées à la main, types de canaux écrits une seule fois.
+[lints.clippy]
+collapsible_if = "allow"
+doc_lazy_continuation = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+enum_variant_names = "allow"
+field_reassign_with_default = "allow"
+zombie_processes = "allow" # (Windows : un processus lancé puis oublié ne laisse rien)

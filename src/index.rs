@@ -174,7 +174,7 @@ impl Data {
                 break;
             }
         }
-        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         // Les meilleurs candidats : on pénalise ce qui est profond ou caché dans AppData / dossiers « . »
         cands.truncate(600);
         for (score, i) in cands.iter_mut() {
@@ -190,7 +190,7 @@ impl Data {
                 *score -= 600;
             }
         }
-        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         cands
             .into_iter()
             .take(limit)
@@ -404,7 +404,7 @@ fn filetime_minutes(ft: u64) -> u32 {
 #[cfg(test)]
 pub fn scan_dir_for_test(root: &Path) -> Data {
     let mut d = Data::default();
-    let r = d.push(&root.to_string_lossy().trim_end_matches('\\').to_string(), true, NONE, 0);
+    let r = d.push(root.to_string_lossy().trim_end_matches('\\'), true, NONE, 0);
     let mut stack = vec![(root.to_path_buf(), r)];
     while let Some((dir, id)) = stack.pop() {
         for (name, is_dir, mtime) in list_names(&dir) {

@@ -886,7 +886,7 @@ impl App {
         // de l'interface : registre + sonde de conteneur).
         #[cfg(windows)]
         if app.is_default {
-            std::thread::spawn(|| winx::default_explorer::refresh_if_moved());
+            std::thread::spawn(winx::default_explorer::refresh_if_moved);
         }
         // Renommage Explorateur → Files : valeurs « Exécuter » existantes repointées vers ce nouvel exe.
         #[cfg(windows)]

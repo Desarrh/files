@@ -688,7 +688,7 @@ pub fn git_ignored(root: &Path) -> Result<Vec<RepoItem>, String> {
     for it in &mut items {
         it.size = tree_size(&root.join(it.rel.replace('/', "\\")));
     }
-    items.sort_by(|a, b| b.size.cmp(&a.size));
+    items.sort_by_key(|a| std::cmp::Reverse(a.size));
     Ok(items)
 }
 
@@ -1315,7 +1315,7 @@ fn watch(dir: &Path, net: Net, tx: &Sender<Msg>, stop: &AtomicBool, ctx: &egui::
                 send(Msg::Down(e));
                 std::thread::sleep(Duration::from_secs(if fails < 3 { 2 } else { 10 }));
                 // Arrêté entre-temps (fermé, plantage hors du moniteur) : on le relance.
-                if fails % 3 == 0 {
+                if fails.is_multiple_of(3) {
                     if let Ok(a) = ensure_running(dir, net) {
                         api = a;
                     }

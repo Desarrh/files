@@ -196,8 +196,8 @@ fn shell_image(path: &Path, size: u32, icon: bool) -> Option<ColorImage> {
             return None;
         }
         // BGRA → RGBA. Beaucoup de miniatures (vidéos, JPEG) ont un alpha à 0 : opaques en vrai.
-        let no_alpha = buf.chunks_exact(4).all(|p| p[3] == 0);
-        for px in buf.chunks_exact_mut(4) {
+        let no_alpha = buf.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if no_alpha {
                 px[3] = 255;

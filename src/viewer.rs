@@ -12,7 +12,8 @@ pub fn find() -> Option<PathBuf> {
             cands.push(dir.join("Lecteur.exe"));
         }
     }
-    for root in [r"C:\Dev\lecteur-universel"] {
+    {
+        let root = r"C:\Dev\lecteur-universel";
         let r = Path::new(root);
         cands.push(r.join("dist").join("Viewer.exe"));
         cands.push(r.join("dist").join("Lecteur.exe"));
@@ -113,7 +114,7 @@ pub fn cli_caps(exe: &Path) -> Option<String> {
         let mut langs: Vec<(u16, u16)> = Vec::new();
         if let Some((p, len)) = query(r"\VarFileInfo\Translation") {
             let pairs = std::slice::from_raw_parts(p as *const u16, (len / 2) as usize);
-            langs.extend(pairs.chunks_exact(2).map(|c| (c[0], c[1])));
+            langs.extend(pairs.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])));
         }
         langs.extend([(0x0000, 0x04B0), (0x0409, 0x04B0), (0x040C, 0x04B0)]);
         for (l, c) in langs {
