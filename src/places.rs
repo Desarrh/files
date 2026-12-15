@@ -366,6 +366,7 @@ impl App {
             .resizable(true)
             .default_size(260.0)
             .min_size(200.0)
+            .max_size((ui.available_width() * 0.35).max(200.0)) // (fenêtre étroite : il cède la place)
             .show_separator_line(false)
             .frame(Frame::NONE.inner_margin(Margin::same(self.marge() as i8)))
             .show(ui, |ui| {

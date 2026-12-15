@@ -521,6 +521,8 @@ pub struct App {
     pub batch: Option<BatchRename>,
     /// Exe du lecteur universel, s'il est installé.
     pub viewer: Option<PathBuf>,
+    /// Applis qui auraient été lancées (rien ne s'ouvre pendant les tests).
+    pub lances: Vec<crate::viewer::Lancement>,
     /// Le lecteur sait répondre à `--formats` (lu dans sa ressource de version, sur un thread).
     viewer_formats: Option<bool>,
     /// Conversions par extension, d'après le lecteur (`None` : demande en cours).
@@ -754,6 +756,7 @@ impl App {
             fullview: None,
             batch: None,
             viewer: crate::viewer::find(),
+            lances: Vec::new(),
             filter_ac: socle::autocomplete::Autocomplete::new(filter_hist),
             filter_field: Default::default(),
             filter_ac_for: None,
@@ -2304,13 +2307,37 @@ impl App {
         }
     }
 
+    /// Seul endroit qui lance une autre appli sur un fichier. Pas de boucle possible : Files ne
+    /// lance rien quand il *reçoit* un fichier (il le montre dans son dossier).
+    fn lancer(&mut self, l: crate::viewer::Lancement) {
+        use crate::viewer::Lancement as L;
+        if cfg!(test) {
+            self.lances.push(l);
+            return;
+        }
+        let r = match l {
+            L::Navigateur(p) if winx::open_in_browser(&p) => Ok(()),
+            L::Viewer(v) => match &self.viewer {
+                Some(exe) if crate::viewer::open(exe, &v) => Ok(()),
+                _ => v.iter().try_for_each(open::that_detached),
+            },
+            L::Navigateur(p) | L::Windows(p) => open::that_detached(&p),
+            L::OuvrirAvec(p) => {
+                winx::open_with(&p);
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            self.toast(tr!("Impossible d’ouvrir : {e}", e = e), true);
+        }
+    }
     fn apply(&mut self, a: Action) {
         match a {
             Action::Navigate(p) => {
                 if p.is_dir() || crate::recents::is_recents(&p) {
                     self.navigate(p);
                 } else if p.exists() {
-                    let _ = open::that_detached(&p);
+                    self.apply(Action::Open(p));
                 } else {
                     self.toast(tr!("Introuvable : {chemin}", chemin = p.display()), true);
                 }
@@ -2360,17 +2387,18 @@ impl App {
                 self.toast(tr!("Fond changé (Apparence pour le régler)"), false);
             }
             Action::Open(p) => {
+                use crate::viewer::{Destination, Lancement};
                 let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
                 if crate::coffre::est_coffre(&p) {
                     self.coffre_montrer(Some(p));
                 } else if p.is_dir() {
                     self.navigate(p);
-                } else if let (true, Some(v), true) = (self.s.use_viewer, self.viewer.clone(), crate::viewer::handles(&ext)) {
-                    if !crate::viewer::open(&v, &[p.clone()]) {
-                        let _ = open::that_detached(&p);
-                    }
-                } else if let Err(e) = open::that_detached(&p) {
-                    self.toast(tr!("Impossible d’ouvrir : {e}", e = e), true);
+                } else {
+                    self.lancer(match crate::viewer::destination(&ext, self.s.use_viewer && self.viewer.is_some()) {
+                        Destination::Navigateur => Lancement::Navigateur(p),
+                        Destination::Viewer => Lancement::Viewer(vec![p]),
+                        Destination::Windows => Lancement::Windows(p),
+                    });
                 }
             }
             Action::Select { path, ctrl, shift } => {
@@ -2549,7 +2577,7 @@ impl App {
                 #[cfg(windows)]
                 winx::properties(&p);
             }
-            Action::OpenWith(p) => winx::open_with(&p),
+            Action::OpenWith(p) => self.lancer(crate::viewer::Lancement::OuvrirAvec(p)),
             Action::Sort(k) => {
                 let path = self.tab().path.clone();
                 if crate::recents::is_recents(&path) {
@@ -2775,12 +2803,15 @@ impl App {
                     });
                 }
             }
-            Action::OpenInViewer(v) => match &self.viewer {
-                Some(exe) => {
-                    crate::viewer::open(exe, &v);
+            Action::OpenInViewer(mut v) => {
+                // (sélection mêlée : seulement ce que Viewer sait lire)
+                v.retain(|p| p.is_file() && p.extension().is_some_and(|e| crate::viewer::handles(&e.to_string_lossy().to_lowercase())));
+                if self.viewer.is_none() {
+                    self.toast(tr!(LECTEUR_ABSENT), true);
+                } else if !v.is_empty() {
+                    self.lancer(crate::viewer::Lancement::Viewer(v));
                 }
-                None => self.toast(tr!(LECTEUR_ABSENT), true),
-            },
+            }
             Action::Convert(fmt, files) => match self.viewer.clone() {
                 Some(viewer) => {
                     self.toast(tr!("Conversion en {format} de {n} fichier…|Conversion en {format} de {n} fichiers…", format = fmt.to_uppercase(), n = files.len()), false);

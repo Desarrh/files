@@ -633,11 +633,41 @@ fn hidden_cmd(prog: &str) -> std::process::Command {
     c
 }
 
+/// Boîte « Ouvrir avec » de Windows. Sur un thread : elle reste ouverte jusqu'au choix.
 pub fn open_with(path: &Path) {
-    let _ = std::process::Command::new("rundll32.exe")
-        .arg("shell32.dll,OpenAs_RunDLL")
-        .arg(path)
-        .spawn();
+    let path = path.to_path_buf();
+    #[cfg(windows)]
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::UI::Shell::{OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+        use windows::core::{HSTRING, PCWSTR};
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let f = HSTRING::from(path.as_os_str());
+        let info = OPENASINFO { pcszFile: PCWSTR(f.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+        let _ = SHOpenWithDialog(None, &info);
+        CoUninitialize();
+    });
+}
+
+/// Programme du navigateur par défaut : celui de Windows pour les adresses `https`, et non pour
+/// `.html` (qui peut être associé à un éditeur ou à Viewer). Lecture seule.
+#[cfg(windows)]
+pub fn default_browser() -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+    use windows::core::{PWSTR, w};
+    let mut buf = [0u16; 1024];
+    let mut n = buf.len() as u32;
+    unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, w!("https"), w!("open"), Some(PWSTR(buf.as_mut_ptr())), &mut n) }.ok().ok()?;
+    let exe = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]));
+    exe.is_file().then_some(exe)
+}
+
+/// Ouvre une page web enregistrée dans le navigateur par défaut. `false` : navigateur introuvable.
+pub fn open_in_browser(path: &Path) -> bool {
+    #[cfg(windows)]
+    return default_browser().is_some_and(|exe| std::process::Command::new(exe).arg(path).spawn().is_ok());
+    #[cfg(not(windows))]
+    return open::that_detached(path).is_ok();
 }
 
 pub fn reveal_in_explorer(path: &Path) {

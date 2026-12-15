@@ -23,9 +23,49 @@ pub fn find() -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_file())
 }
 
-/// Le lecteur sait-il ouvrir ce type ?
+/// Ce que Viewer sait lire (même liste que son `kind.rs`, plus quelques codes sources qu'il
+/// ouvre comme du texte). Ne pas confondre avec `targets` : ce qu'il sait *convertir*.
 pub fn handles(ext: &str) -> bool {
-    !targets(ext).is_empty()
+    static IMAGES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    matches!(
+        ext,
+        "pdf" | "docx" | "exr"
+            | "mp3" | "wav" | "m4a" | "aac" | "flac" | "wma" | "ogg"
+            | "mp4" | "mov" | "m4v" | "mkv" | "avi" | "wmv" | "webm"
+            | "txt" | "md" | "log" | "csv" | "json" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "xml" | "html" | "htm" | "css"
+            | "js" | "ts" | "tsx" | "jsx" | "rs" | "py" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "go" | "sh" | "ps1" | "bat"
+            | "sql" | "lua" | "gd" | "kt" | "swift" | "php" | "rb" | "srt" | "vtt"
+            | "scss" | "vue" | "svelte" | "lock" | "env"
+    ) || IMAGES.get_or_init(socle::images::extensions).contains(&ext)
+}
+
+/// Appli qui ouvre un fichier au double-clic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Destination {
+    /// Navigateur par défaut, même si Windows associe l'extension à un éditeur ou à Viewer.
+    Navigateur,
+    Viewer,
+    /// Appli par défaut de Windows. Les raccourcis `.url` en font partie : c'est Windows qui suit
+    /// leur adresse, dans le navigateur (ou dans Steam pour un `steam://`).
+    Windows,
+}
+
+/// Règle d'ouverture, la même partout. `viewer` : Viewer est installé et choisi dans les réglages.
+pub fn destination(ext: &str, viewer: bool) -> Destination {
+    match ext {
+        "html" | "htm" | "xhtml" | "xht" | "shtml" | "mht" | "mhtml" => Destination::Navigateur,
+        e if viewer && handles(e) => Destination::Viewer,
+        _ => Destination::Windows,
+    }
+}
+
+/// Un programme à lancer. Les tests l'enregistrent au lieu de l'exécuter (`App::lancer`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Lancement {
+    Navigateur(PathBuf),
+    Viewer(Vec<PathBuf>),
+    Windows(PathBuf),
+    OuvrirAvec(PathBuf),
 }
 
 /// Une cible de conversion (`--convert <ext>`).

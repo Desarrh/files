@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(deprecated)]
 
+/// Plus petite fenêtre où tout tient encore (texte à 130 % compris).
+pub const MIN_W: f32 = 640.0;
+pub const MIN_H: f32 = 480.0;
+
 mod app;
 mod bursts;
 mod coffre;
@@ -242,8 +246,8 @@ impl ApplicationHandler<UserEvent> for Runner {
         let (w, h) = self.settings.as_ref().and_then(|s| s.window).unwrap_or((1280.0, 800.0));
         let attrs = Window::default_attributes()
             .with_title("Files")
-            .with_inner_size(LogicalSize::new(w.max(760.0), h.max(480.0)))
-            .with_min_inner_size(LogicalSize::new(760.0, 480.0))
+            .with_inner_size(LogicalSize::new(w.max(MIN_W), h.max(MIN_H)))
+            .with_min_inner_size(LogicalSize::new(MIN_W, MIN_H))
             .with_window_icon(window_icon());
         // Mode test (règle n° 0) : fenêtre créée invisible et sans focus, puis rendue transparente.
         let test = socle::testmode::enabled();

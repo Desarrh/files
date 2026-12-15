@@ -190,6 +190,8 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   isn't running (measured on Windows 11).
   Not redirected: an app that runs `explorer.exe <path>` (or `explorer /select,…`) itself still gets Windows Explorer.
 - Single window: launching it again opens a tab in the existing window (named pipe, < 1 ms, no polling)
+- Web pages (`.html`, `.htm`, `.mht`…) always open in your default browser. Media, images, PDF, Word, Markdown and code open
+  in Viewer when it is installed and enabled; everything else opens in its default Windows app
 - Pairs with [Lecteur universel](https://github.com/Desarrh/lecteur-universel): double-click media and documents to open them
   there, right-click → *Convertir en…* to convert. The list of formats comes from the viewer itself
   (`--formats`), with a built-in list as fallback for older versions

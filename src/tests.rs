@@ -3141,3 +3141,211 @@ fn coffre_entree_valide_le_mot_de_passe() {
     drop(app);
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Place d'un élément dessiné dans cette image, pour les tests de mise en page.
+pub fn noter(ui: &egui::Ui, nom: &'static str, r: egui::Rect) {
+    ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(&'static str, egui::Rect)>>(egui::Id::new("test.places")).push((nom, r)));
+}
+
+/// Règle d'ouverture : extension → appli, avec et sans le réglage « Viewer ».
+#[test]
+fn ouverture_tableau_des_extensions() {
+    use crate::viewer::{Destination::*, destination};
+    let table = [
+        ("html htm xhtml xht shtml mht mhtml", Navigateur, Navigateur),
+        ("png jpg jpeg jfif webp gif bmp ico tif tiff heic heif avif svg psd tga dds exr jxl dng cr2 nef arw", Viewer, Windows),
+        ("pdf docx", Viewer, Windows),
+        ("mp3 wav m4a aac flac wma ogg mp4 mov m4v mkv avi wmv webm", Viewer, Windows),
+        ("txt md log csv json toml yaml yml ini cfg xml css js ts tsx jsx rs py c h cpp hpp cs java go sh ps1 bat sql lua gd kt swift php rb srt vtt", Viewer, Windows),
+        // .url : c'est Windows qui suit l'adresse, dans le navigateur
+        ("url website lnk exe msi zip rar 7z doc xls xlsx ppt pptx odt epub blend godot tscn torrent iso ttf dll inconnu", Windows, Windows),
+        ("", Windows, Windows),
+    ];
+    for (exts, avec, sans) in table {
+        for e in exts.split(' ') {
+            assert_eq!(destination(e, true), avec, ".{e} avec Viewer");
+            assert_eq!(destination(e, false), sans, ".{e} sans Viewer");
+        }
+    }
+    // tout ce qui se convertit avec Viewer, il sait aussi l'ouvrir (sauf les types de Godot, à leur appli)
+    for e in ["png", "pdf", "docx", "mp3", "mp4", "html", "md"] {
+        assert!(!crate::viewer::targets(e).is_empty() && crate::viewer::handles(e), ".{e}");
+    }
+}
+
+/// Navigateur par défaut lu dans Windows (lecture seule, rien n'est lancé) : jamais Files ni Viewer.
+#[test]
+fn ouverture_navigateur_par_defaut() {
+    if let Some(exe) = crate::winx::default_browser() {
+        println!("navigateur : {}", exe.display());
+        let nom = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert!(nom.ends_with(".exe") && !["files.exe", "viewer.exe"].contains(&nom.as_str()), "{nom}");
+    }
+}
+
+/// Chaque chemin d'ouverture suit la même règle. Rien n'est lancé : `App::lancer` enregistre.
+#[test]
+fn ouverture_par_tous_les_chemins() {
+    use crate::app::Action;
+    use crate::viewer::Lancement::*;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let d = tmpdir("ouverture");
+    for n in ["page.HTML", "note.md", "photo.heic", "livre.xlsx", "site.url"] {
+        std::fs::write(d.join(n), b"x").unwrap();
+    }
+    let p = |n: &str| d.join(n);
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, preview: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    app.viewer = Some(PathBuf::from(r"C:\faux\Viewer.exe"));
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 5);
+    let faire = |app: &mut crate::app::App, a: Action| {
+        app.actions.push(a);
+        app.apply_actions();
+        std::mem::take(&mut app.lances)
+    };
+    // « Ouvrir » : double-clic, menu, recherche, récents, carte, aperçu et vue Dev passent par là
+    assert_eq!(faire(&mut app, Action::Open(p("page.HTML"))), [Navigateur(p("page.HTML"))]);
+    assert_eq!(faire(&mut app, Action::Open(p("note.md"))), [Viewer(vec![p("note.md")])]);
+    assert_eq!(faire(&mut app, Action::Open(p("photo.heic"))), [Viewer(vec![p("photo.heic")])]);
+    assert_eq!(faire(&mut app, Action::Open(p("livre.xlsx"))), [Windows(p("livre.xlsx"))]);
+    assert_eq!(faire(&mut app, Action::Open(p("site.url"))), [Windows(p("site.url"))]);
+    // barre d'adresse : le chemin d'un fichier suit la même règle
+    assert_eq!(faire(&mut app, Action::Navigate(p("page.HTML"))), [Navigateur(p("page.HTML"))]);
+    // « Ouvrir avec… » : la boîte de Windows ; « Ouvrir avec Viewer » : Viewer, même pour une page web
+    assert_eq!(faire(&mut app, Action::OpenWith(p("note.md"))), [OuvrirAvec(p("note.md"))]);
+    assert_eq!(faire(&mut app, Action::OpenInViewer(vec![p("page.HTML"), p("livre.xlsx"), d.clone()])), [Viewer(vec![p("page.HTML")])]);
+    // touche Entrée sur la sélection
+    faire(&mut app, Action::SelectOnly(p("page.HTML")));
+    image_avec(&ctx, &mut app, vec![touche(egui::Key::Enter, true)]);
+    assert_eq!(std::mem::take(&mut app.lances), [Navigateur(p("page.HTML"))]);
+    // double-clic dans la liste (événements egui, pas la vraie souris)
+    image_avec(&ctx, &mut app, vec![touche(egui::Key::Enter, false)]);
+    let rang = app.tab().view_index_of(&p("note.md")).unwrap();
+    ctx.data_mut(|d| d.remove::<Vec<(&'static str, egui::Rect)>>(egui::Id::new("test.places")));
+    image_avec(&ctx, &mut app, vec![]);
+    let lignes: Vec<egui::Rect> = places(&ctx, "ligne");
+    let pos = lignes[rang].left_center() + egui::vec2(60.0, 0.0);
+    let clic = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    image_avec(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false, true, false] {
+        image_avec(&ctx, &mut app, vec![clic(pressed)]);
+    }
+    assert_eq!(std::mem::take(&mut app.lances), [Viewer(vec![p("note.md")])], "double-clic");
+    // réglage « Viewer » décoché : Windows, mais toujours le navigateur pour le web
+    app.s.use_viewer = false;
+    assert_eq!(faire(&mut app, Action::Open(p("note.md"))), [Windows(p("note.md"))]);
+    assert_eq!(faire(&mut app, Action::Open(p("page.HTML"))), [Navigateur(p("page.HTML"))]);
+    // pas de boucle : un fichier *reçu* (de Windows, de Viewer) est montré, jamais rouvert
+    app.inbox_tx.send(p("page.HTML").to_string_lossy().into_owned()).unwrap();
+    tourner(&ctx, &mut app, |a| a.tab().revealed.is_some());
+    tourner(&ctx, &mut app, |_| true);
+    assert!(app.lances.is_empty(), "un fichier reçu n'est jamais relancé : {:?}", app.lances);
+    drop(app);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+fn places(ctx: &egui::Context, nom: &str) -> Vec<egui::Rect> {
+    let v: Vec<(&'static str, egui::Rect)> = ctx.data(|d| d.get_temp(egui::Id::new("test.places"))).unwrap_or_default();
+    v.into_iter().filter(|x| x.0 == nom).map(|x| x.1).collect()
+}
+
+/// Fil d'Ariane aligné, et rien ne se superpose dans la barre, de la plus petite fenêtre à une
+/// grande, à 100 % et 130 %, avec un nom de dossier très long.
+#[test]
+fn barre_sans_superposition() {
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let base = tmpdir("barre");
+    let long = base.join("Un dossier au nom vraiment très long pour vérifier que la barre le coupe proprement");
+    std::fs::create_dir_all(&long).unwrap();
+    for texte in [1.0f32, 1.3] {
+        for dossier in [PathBuf::from(r"C:\"), PathBuf::from(r"C:\Windows"), base.clone(), long.clone()] {
+            for filtre in ["", "abc"] {
+                let ctx = egui::Context::default();
+                let mut s = crate::app::Settings { tabs: vec![dossier.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+                s.apparence.taille_texte = texte;
+                let mut app = crate::app::App::new(&ctx, s);
+                app.tabs[0].filter = filtre.into();
+                for w in [crate::MIN_W, 700.0, 760.0, 860.0, 1000.0, 1280.0, 1900.0] {
+                    for n in 0..3 {
+                        ctx.data_mut(|d| d.remove::<Vec<(&'static str, egui::Rect)>>(egui::Id::new("test.places")));
+                        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 600.0))), time: Some(f64::from(w) + f64::from(n)), ..Default::default() };
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            app.tick();
+                            app.draw(ui);
+                        });
+                        out.textures_delta.clear();
+                    }
+                    let cas = format!("{} à {w} px, texte {texte}, filtre « {filtre} »", dossier.display());
+                    let (adresse, courant) = (places(&ctx, "adresse"), places(&ctx, "courant"));
+                    let boutons = places(&ctx, "filtre");
+                    let (a, f) = (adresse[0], boutons[0]);
+                    assert!(a.right() <= f.left() + 0.5, "adresse {a:?} sous le filtre {f:?} : {cas}");
+                    assert!(f.right() <= w - 14.0 - 40.0 && f.left() > a.left(), "filtre hors de la barre {f:?} : {cas}");
+                    let Some(c) = courant.first() else {
+                        assert!(!filtre.is_empty(), "dossier courant absent : {cas}");
+                        continue;
+                    };
+                    assert!(c.right() <= a.right() + 0.5 && c.left() >= a.left() && c.width() >= 24.0, "pastille {c:?} hors de {a:?} : {cas}");
+                    for r in places(&ctx, "parent") {
+                        assert!((r.center().y - c.center().y).abs() < 0.6, "alignement {r:?} / {c:?} : {cas}");
+                        assert!(r.right() <= c.left(), "parent sur la pastille : {cas}");
+                    }
+                    let nav = places(&ctx, "nav")[0];
+                    assert!((nav.center().y - c.center().y).abs() < 1.1, "boutons {nav:?} / pastille {c:?} : {cas}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Captures à plusieurs largeurs, texte à 100 % et 130 % : liste, grille, double volet, Dev,
+/// filtre ouvert, message long. `CAPTURE_DIR=… cargo test capture_largeurs -- --ignored`
+#[test]
+#[ignore]
+fn capture_largeurs() {
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()));
+    let base = tmpdir("largeurs");
+    let d = base.join("Un dossier au nom vraiment très long pour vérifier la barre");
+    std::fs::create_dir_all(d.join("Sous-dossier au nom lui aussi beaucoup trop long pour une colonne étroite")).unwrap();
+    for n in ["page.html", "note.md", "Rapport annuel très détaillé de la société imaginaire, version finale corrigée.pdf", "photo.jpg"] {
+        std::fs::write(d.join(n), vec![b'x'; 12_345]).unwrap();
+    }
+    git_t(&d, &["init", "-q"]);
+    for texte in [1.0f32, 1.3] {
+        for (vue, w, h) in [("liste", 640, 480), ("liste", 800, 600), ("liste", 1000, 650), ("liste", 1280, 700), ("grille", 640, 480), ("dev", 1280, 700), ("dev", 800, 800), ("adresse", 1000, 600), ("court", 1280, 700), ("double", 640, 480), ("double", 1000, 600), ("dev", 640, 480), ("dev", 1000, 600), ("filtre", 640, 480), ("menu", 640, 480), ("apparence", 640, 480)] {
+            let mut s = crate::app::Settings { tabs: vec![d.clone(), base.clone()], dark: Some(true), grid: vue == "grille", dev: vue == "dev", global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+            s.apparence.taille_texte = texte;
+            s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
+            if vue == "court" {
+                s.tabs = vec![PathBuf::from(r"C:\Windows\Fonts")];
+            }
+            let d2 = d.clone();
+            capture_png(&outdir.join(format!("{vue}-{w}-{}.png", (texte * 100.0) as u32)), s, w, h, move |app, n| {
+                if n == 3 {
+                    app.actions.push(crate::app::Action::SelectOnly(d2.join("note.md")));
+                    if vue == "double" {
+                        app.split_other = Some(1);
+                    }
+                    if vue == "adresse" {
+                        app.tabs[0].address = Some(d2.display().to_string());
+                        app.toast(socle::tr!("{label} : {erreurs}", label = "Copie", erreurs = "un message vraiment très long ".repeat(12)), true);
+                    }
+                    if vue == "filtre" {
+                        app.ctx.memory_mut(|m| m.request_focus(egui::Id::new("search")));
+                    }
+                    if vue == "apparence" {
+                        app.apparence_ouverte = true;
+                    }
+                }
+                if vue == "menu" && n >= 4 {
+                    let b = places(&app.ctx, "plus").last().copied().unwrap().center();
+                    let clic = |pressed| egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                    *CAPTURE_EVENTS.lock().unwrap() = match n { 4 => vec![egui::Event::PointerMoved(b), clic(true)], 5 => vec![clic(false)], _ => vec![] };
+                }
+            }, |a| !a.tab().loading);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
