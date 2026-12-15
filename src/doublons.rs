@@ -161,7 +161,10 @@ pub fn demarrer(racine: PathBuf, tout: bool, ctx: egui::Context) -> Recherche {
     let (progres, stop) = (Arc::new(Progres::default()), Arc::new(AtomicBool::new(false)));
     let (p, s) = (progres.clone(), stop.clone());
     std::thread::spawn(move || {
-        arriere_plan();
+        // (tests : sur un PC saturé, ce fil n'avance presque plus)
+        if !cfg!(test) {
+            arriere_plan();
+        }
         chercher(&racine, tout, &p, &s, &tx);
         p.fini.store(true, Relaxed);
         ctx.request_repaint();

@@ -204,6 +204,7 @@ fn boucle(listener: TcpListener, st: Arc<Etat>) {
                 let ok = std::thread::Builder::new().name("telephone-cnx".into()).spawn({
                     let st = st.clone();
                     move || {
+                        let _occupe = crate::occupe::Occupe::nouveau();
                         traiter(s, &st);
                         st.actives.fetch_sub(1, Ordering::SeqCst);
                     }

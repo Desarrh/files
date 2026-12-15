@@ -2,8 +2,9 @@
 //!
 //! - Les liens sont gardés dans `%LOCALAPPDATA%\Explorateur\partage\liens.json` (écrit par l'interface) ;
 //!   les compteurs de téléchargements dans `compteurs.json` (écrit par le serveur seulement).
-//! - Il survit à une mise à jour et tourne alors depuis `Files.exe.old` (le relancer changerait
-//!   l'adresse des liens déjà donnés) : le socle (≥ 0.6.1) laisse ce fichier et prend un autre nom.
+//! - Il survit à une mise à jour faite depuis Files et tourne alors depuis `Files.exe.old` (le
+//!   relancer changerait l'adresse des liens déjà donnés) : le socle laisse ce fichier et prend un
+//!   autre nom. Copper, lui, le ferme (sauf pendant un envoi) et le relance : l'adresse change.
 //! - Le serveur est un processus à part, sans fenêtre : `Explorateur.exe --partage`. Il écoute sur
 //!   127.0.0.1 seulement (aucune demande du pare-feu) et ouvre un **tunnel Cloudflare rapide**
 //!   (`cloudflared`, téléchargé à la demande, connexions sortantes seulement) qui donne une adresse
@@ -18,6 +19,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -361,6 +363,7 @@ pub fn handle(mut s: TcpStream, dir: &Path) {
                 return;
             }
             let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+            let _occupe = crate::occupe::Occupe::nouveau();
             let _ = std::io::copy(&mut f.take(len), &mut s);
         }
         _ => gone(&mut s),
@@ -476,7 +479,14 @@ pub fn start_tunnel(dir: &Path, port: u16) -> Result<(std::process::Child, Strin
             }
         }
     });
-    match rx.recv_timeout(Duration::from_secs(40)) {
+    let debut = std::time::Instant::now();
+    let url = loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if debut.elapsed() < Duration::from_secs(40) && !ARRET.load(SeqCst) => {}
+            r => break r,
+        }
+    };
+    match url {
         Ok(u) => Ok((child, u)),
         Err(_) => {
             let _ = child.kill();
@@ -486,6 +496,9 @@ pub fn start_tunnel(dir: &Path, port: u16) -> Result<(std::process::Child, Strin
 }
 
 // ---------- Processus de fond ----------
+
+/// Copper demande la fermeture du serveur de fond.
+static ARRET: AtomicBool = AtomicBool::new(false);
 
 const RUN_NAME: &str = "Explorateur partage";
 
@@ -541,6 +554,18 @@ pub fn wait_url(dir: &Path) -> Result<String, String> {
 
 /// `Explorateur.exe --partage` : sert les liens tant qu'il en reste de valables, puis s'arrête.
 pub fn run_background() {
+    let boucle = std::thread::current();
+    socle::copper::ecouter(move || {
+        if crate::occupe::en_cours() {
+            return; // un envoi vient de commencer : Copper remet sa mise à jour à plus tard
+        }
+        ARRET.store(true, SeqCst);
+        boucle.unpark();
+        // La boucle ferme le tunnel et sort. Seul le téléchargement du tunnel peut la retenir (il
+        // reprendra au prochain lancement).
+        std::thread::sleep(Duration::from_secs(10));
+        std::process::exit(0);
+    });
     let dir = dir();
     if load(&dir).iter().all(|s| !s.active()) {
         set_autostart(false);
@@ -561,7 +586,7 @@ pub fn run_background() {
     let d2 = dir.clone();
     std::thread::spawn(move || serve(listener, d2));
     let mut tunnel: Option<std::process::Child> = None;
-    loop {
+    while !ARRET.load(SeqCst) {
         if load(&dir).iter().all(|s| !s.active()) {
             break;
         }
@@ -578,10 +603,17 @@ pub fn run_background() {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(15));
+        if !ARRET.load(SeqCst) {
+            std::thread::park_timeout(Duration::from_secs(15));
+        }
     }
     if let Some(mut c) = tunnel {
         let _ = c.kill(); // notre propre processus enfant
+    }
+    if ARRET.load(SeqCst) {
+        // Relancé juste après par Copper : même port, et toujours au démarrage de Windows.
+        set_state(&dir, &State { port, url: String::new() });
+        return;
     }
     set_state(&dir, &State::default());
     set_autostart(false);

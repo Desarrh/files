@@ -608,7 +608,9 @@ pub fn enregistrer_plus_tard() {
     o.generation += 1;
     let (copie, numero) = (o.coffre.copie(), o.generation);
     drop(g);
+    let occupe = crate::occupe::Occupe::nouveau();
     std::thread::spawn(move || {
+        let _occupe = occupe;
         let mut fait = ECRITURE.lock().unwrap_or_else(|e| e.into_inner());
         if *fait >= numero {
             return; // une version plus récente est déjà écrite

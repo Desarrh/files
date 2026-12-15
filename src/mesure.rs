@@ -38,7 +38,6 @@ impl Mesure {
     pub fn regler(&self, s: &mut crate::app::Settings) {
         s.global_index = false;
         s.folder_sizes = false;
-        s.auto_update = false;
         s.dark = None;
         s.apparence.theme = Some(socle::theme::ModeTheme::Clair);
         s.dev = false;
@@ -46,7 +45,7 @@ impl Mesure {
         s.preview = true;
         s.grid = self.defiler == Some(true);
         s.window = Some((1280.0, 800.0));
-        if let Some(d) = std::env::args().skip(1).find(|a| !a.starts_with("--")) {
+        if let Some(d) = socle::update::arguments().into_iter().find(|a| !a.starts_with("--")) {
             s.tabs = vec![PathBuf::from(d)];
             s.active = 0;
         }

@@ -196,6 +196,10 @@ impl App {
                 // captures (`CAPTURE_DEFILER`) : seulement le bas (texte, nuit, thèmes, raccourcis)
                 let bas = socle::testmode::enabled() && std::env::var("CAPTURE_DEFILER").is_ok_and(|v| !v.is_empty());
                 egui::ScrollArea::vertical().max_height(haut).min_scrolled_height(haut.min(600.0)).show(ui, |ui| {
+                    if !bas {
+                        self.maj.bloc(ui, &self.pal);
+                        ui.add_space(14.0);
+                    }
                     if bas {
                         self.hab.reglages_perso(ui);
                     } else {
@@ -589,7 +593,9 @@ impl App {
                 ui.label(socle::tr!(socle::i18n::txt::LANGUE));
                 socle::i18n::setting(ui, &mut self.s.langue);
             });
-            ui.checkbox(&mut self.s.auto_update, tr!("Mises à jour automatiques"));
+            if ui.checkbox(&mut self.maj.reglages.auto, tr!("Mises à jour automatiques")).changed() {
+                self.s.maj = self.maj.reglages.clone();
+            }
             if ui
                 .button(tr!("Vérifier les mises à jour (v{v})", v = env!("CARGO_PKG_VERSION")))
                 .on_hover_text(tr!(socle::i18n::txt::VERSIONS, app = "Files", v = env!("CARGO_PKG_VERSION"), s = socle::VERSION))
@@ -806,22 +812,11 @@ impl App {
                         let ms = format!("{:.0} ms", t.load_ms.max(1.0));
                         ui.label(RichText::new(&ms).color(p.muted).size(12.0)).on_hover_text(tr!("ouvert en {ms} ms", ms = format!("{:.0}", t.load_ms.max(1.0))));
                     }
-                    // (à droite, donc posé avant le texte de gauche : jamais poussé hors de la barre)
-                    if let Some(busy) = self.update_busy {
-                        ui.label(RichText::new(busy).color(p.muted).size(12.0));
-                    } else if let (Some(r), None) = (&self.update, (self.installation.etat() != socle::update::Etat::Repos).then_some(())) {
-                        let large = ui.available_width() > 560.0 * self.hab.apparence.taille_texte.max(1.0);
-                        if large && ui.add(egui::Button::new(RichText::new(tr!("nouveautés")).size(12.0).underline()).frame(false)).clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(&r.page));
-                        }
-                        let dispo = if large { tr!(socle::i18n::txt::MAJ_DISPO, v = r.tag) } else { r.tag.clone() };
-                        let txt = format!("⬆ {dispo} — {}", tr!(socle::i18n::txt::INSTALLER));
-                        let b = ui.add(egui::Button::new(RichText::new(txt).color(p.on_accent).size(12.0)).fill(p.accent)).on_hover_text(tr!(socle::i18n::txt::MAJ_INFOBULLE));
-                        #[cfg(test)]
-                        crate::tests::noter(ui, "installer", b.rect);
-                        if b.clicked() {
-                            self.actions.push(Action::InstallUpdate);
-                        }
+                    // (à droite, donc posée avant le texte de gauche : jamais poussée hors de la barre)
+                    self.maj.pastille(ui, &p);
+                    #[cfg(test)]
+                    if self.maj.disponible().is_some() {
+                        crate::tests::noter(ui, "installer", ui.min_rect());
                     }
                     if self.doublons.as_ref().is_some_and(|d| !d.visible) && ui.add(egui::Button::new(RichText::new(tr!("Doublons")).size(12.0).underline()).frame(false)).on_hover_text(tr!("Revenir à la recherche de doublons")).clicked() {
                         if let Some(d) = self.doublons.as_mut() {
@@ -870,21 +865,17 @@ impl App {
 
     /// Avancement ou échec d'une mise à jour, au-dessus de la barre du bas, dans toutes les vues.
     fn draw_maj(&mut self, ui: &mut Ui) {
-        if self.installation.etat() == socle::update::Etat::Repos {
-            return;
-        }
-        let marge = Frame::NONE.outer_margin(Margin::symmetric(10, 4));
-        let finie = egui::Panel::bottom("maj").show_separator_line(false).resizable(false).frame(marge).show(ui, |ui| {
-            let finie = socle::ui::maj::bandeau(ui, &self.pal, &self.installation);
-            #[cfg(test)]
-            crate::tests::noter(ui, "maj", ui.min_rect());
-            finie
+        egui::Panel::bottom("maj").show_separator_line(false).resizable(false).frame(Frame::NONE).show(ui, |ui| {
+            let marge = vec2(10.0, 4.0);
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink2(marge)));
+            self.maj.bandeau(&mut c, &self.pal);
+            // rien à dire : aucune place prise
+            if c.min_rect().height() > 1.0 {
+                ui.allocate_rect(c.min_rect().expand2(marge), Sense::hover());
+                #[cfg(test)]
+                crate::tests::noter(ui, "maj", c.min_rect());
+            }
         });
-        if finie.inner && !cfg!(test) {
-            // La nouvelle version tourne : on enregistre et on s'arrête.
-            self.flush_settings(None);
-            std::process::exit(0);
-        }
     }
 
     // ---------- Fichiers ----------

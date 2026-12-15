@@ -15,6 +15,7 @@ mod fsx;
 mod git;
 mod index;
 mod mesure;
+mod occupe;
 mod ops;
 mod partage;
 mod partage_ui;
@@ -41,6 +42,7 @@ mod winx;
 
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use std::num::NonZeroU32;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -57,11 +59,14 @@ struct Gfx {
     egui: egui_winit::State,
     _context: softbuffer::Context<Rc<Window>>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    renderer: EguiSoftwareRender,
+    /// Partagé avec le socle, qui repose l'interface sur le fond quand la fenêtre bouge.
+    renderer: Rc<RefCell<EguiSoftwareRender>>,
 }
 
 enum UserEvent {
     RepaintAt(Instant),
+    /// Copper demande la fermeture, pour mettre Files à jour.
+    Quitter,
 }
 
 struct Runner {
@@ -114,7 +119,7 @@ impl Runner {
         {
             let px: &mut [[u8; 4]] = bytemuck::cast_slice_mut(&mut buf[..]);
             let mut target = BufferMutRef::new(px, w.get() as usize, h.get() as usize);
-            gfx.renderer.render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
+            gfx.renderer.borrow_mut().render(&mut target, &prims, &out.textures_delta, out.pixels_per_point);
             out.textures_delta.clear(); // appliquées (egui 0.37 le vérifie en débogage)
         }
         let _ = buf.present();
@@ -137,7 +142,10 @@ impl Runner {
                     }
                 }
             }
-            socle::update::confirm_started();
+            if socle::update::confirm_started() {
+                // l'autre nom livré à côté (`Explorateur.exe`) suit la nouvelle version
+                std::thread::spawn(|| socle::update::accorder_copies(&["Files.exe", "Explorateur.exe"]));
+            }
         }
 
         // Explorateur par défaut : la fenêtre s'annonce au Shell avec le dossier de l'onglet actif,
@@ -274,7 +282,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             None,
             Some(8192),
         );
-        let renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+        let renderer = Rc::new(RefCell::new(EguiSoftwareRender::new(ColorFieldOrder::Bgra)));
         if self.app.is_none() {
             let s = self.settings.take().unwrap_or_default();
             let mut app = app::App::new(&self.ctx, s);
@@ -286,6 +294,12 @@ impl ApplicationHandler<UserEvent> for Runner {
                     if let RawWindowHandle::Win32(w) = h.as_raw() {
                         app.hwnd = w.hwnd.get();
                         app.hab.set_fenetre(app.hwnd);
+                        let r = renderer.clone();
+                        app.hab.suivre(move |px, w, h| {
+                            if let Ok(mut r) = r.try_borrow_mut() {
+                                r.blit_canvas_to_buffer(&mut BufferMutRef::new(bytemuck::cast_slice_mut(px), w, h));
+                            }
+                        });
                         coffre::veille::surveiller(app.hwnd);
                     }
                 }
@@ -317,7 +331,12 @@ impl ApplicationHandler<UserEvent> for Runner {
                 self.save();
                 el.exit();
             }
-            WindowEvent::RedrawRequested => self.paint(),
+            WindowEvent::RedrawRequested => {
+                self.paint();
+                if self.app.as_ref().is_some_and(|a| a.quitter) {
+                    el.exit(); // (`exiting` ferme le coffre et enregistre)
+                }
+            }
             // fond « Windows » : le fond d'écran reste à sa place quand la fenêtre bouge
             WindowEvent::Moved(_) if self.app.as_ref().is_some_and(|a| a.hab.suit_le_bureau()) => gfx.window.request_redraw(),
             _ => {
@@ -328,8 +347,14 @@ impl ApplicationHandler<UserEvent> for Runner {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
-        let UserEvent::RepaintAt(t) = ev;
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+        let UserEvent::RepaintAt(t) = ev else {
+            // (une copie vient de commencer : on reste, Copper remet sa mise à jour à plus tard)
+            if !occupe::en_cours() {
+                el.exit();
+            }
+            return;
+        };
         if t <= Instant::now() {
             if let Some(g) = &self.gfx {
                 g.window.request_redraw();
@@ -382,11 +407,14 @@ fn main() {
     // Ouverture de session (clé « Exécuter ») : relance la synchro si elle est activée, sans
     // fenêtre, puis s'arrête. Avant la mise à jour à l'essai : ce lancement n'est pas un démarrage.
     // Serveur des liens d'envoi, sans fenêtre (lancé par l'explorateur ou à l'ouverture de session).
-    if std::env::args().any(|a| a == "--partage") {
+    let args = socle::update::arguments();
+    if args.iter().any(|a| a == "--partage") {
         partage::run_background();
         return;
     }
-    if std::env::args().any(|a| a == "--synchro") {
+    if args.iter().any(|a| a == "--synchro") {
+        // (Syncthing est un processus à part ; tout ce qui est écrit ici l'est d'un bloc)
+        socle::copper::ecouter(|| std::process::exit(0));
         if app::Settings::load().sync {
             let _ = synchro::ensure_running(&synchro::dir(), synchro::Net::Internet);
         }
@@ -403,11 +431,11 @@ fn main() {
     // Déjà ouvert ? Le dossier (ou un fichier, montré dans son dossier) part à la fenêtre existante
     // (nouvel onglet) et on s'arrête.
     // Secours : remettre l'Explorateur Windows par défaut, sans ouvrir de fenêtre.
-    if std::env::args().any(|a| a == "--retablir-explorateur") {
+    if args.iter().any(|a| a == "--retablir-explorateur") {
         winx::default_explorer::disable();
         return;
     }
-    let dir_arg: Vec<String> = app::arg_path(std::env::args().skip(1)).filter(|a| std::path::Path::new(a).exists()).into_iter().collect();
+    let dir_arg: Vec<String> = app::arg_path(args).filter(|a| std::path::Path::new(a).exists()).into_iter().collect();
     // (après une mise à jour, la nouvelle fenêtre démarre même si l'ancienne tient encore le mutex)
     let mut instance = None;
     match socle::instance::start(app::app_name(), &dir_arg) {
@@ -422,6 +450,10 @@ fn main() {
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("boucle d’événements");
     let proxy = event_loop.create_proxy();
+    let p3 = proxy.clone();
+    socle::copper::ecouter(move || {
+        let _ = p3.send_event(UserEvent::Quitter);
+    });
     let ctx = egui::Context::default();
     let p2 = proxy.clone();
     ctx.set_request_repaint_callback(move |info| {

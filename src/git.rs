@@ -177,6 +177,8 @@ fn out(mut c: Command) -> Result<String, String> {
 }
 
 fn handle(req: Req) -> Resp {
+    let ecrit = matches!(req, Req::Commit { .. } | Req::Push(_) | Req::Restore { .. } | Req::BurstRestore { .. });
+    let _occupe = ecrit.then(crate::occupe::Occupe::nouveau);
     match req {
         Req::Detect(path) => {
             let mut c = git(&path);

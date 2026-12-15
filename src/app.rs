@@ -75,9 +75,11 @@ pub struct Settings {
     pub quick_viewer: bool,
     /// Index global de tous les fichiers (recherche instantanée dans Ctrl+P).
     pub global_index: bool,
-    /// Vérifier les mises à jour sur GitHub (au plus une fois par jour).
-    pub auto_update: bool,
-    pub last_update_check: i64,
+    /// Mises à jour : recherche quotidienne et date de la dernière (socle).
+    pub maj: socle::ui::maj::Reglages,
+    /// Ancien choix « Mises à jour automatiques » (≤ 0.16), repris une fois dans `maj`.
+    #[serde(skip_serializing)]
+    pub auto_update: Option<bool>,
     /// Synchro de dossiers active (Syncthing piloté, relancé à chaque ouverture de session).
     pub sync: bool,
     /// Invitations ouvertes (pour accepter qui les utilise).
@@ -117,8 +119,8 @@ impl Default for Settings {
             use_viewer: true,
             quick_viewer: true,
             global_index: true,
-            auto_update: true,
-            last_update_check: 0,
+            maj: Default::default(),
+            auto_update: None,
             sync: false,
             sync_invites: vec![],
             apparence: Default::default(),
@@ -405,11 +407,6 @@ pub enum Action {
     OpenInViewer(Vec<PathBuf>),
     Convert(String, Vec<PathBuf>),
     CheckUpdate,
-    InstallUpdate,
-}
-
-pub enum UpdateMsg {
-    Checked { manual: bool, res: Result<Option<socle::update::Release>, String> },
 }
 
 /// État de la palette « Aller à » (Ctrl+P).
@@ -556,13 +553,10 @@ pub struct App {
     pub space_maps: HashMap<u64, crate::spacemap::MapState>,
     recents_seen: u64,
     recents_loaded_at: Instant,
-    /// Mise à jour disponible (bandeau dans la barre d'état).
-    pub update: Option<socle::update::Release>,
-    pub update_busy: Option<&'static str>,
-    /// Installation d'une mise à jour, montrée par le bandeau du socle.
-    pub installation: socle::update::Installation,
-    update_tx: Sender<UpdateMsg>,
-    update_rx: Receiver<UpdateMsg>,
+    /// Mises à jour : bloc d'Apparence, pastille de la barre du bas, bandeau (socle).
+    pub maj: socle::ui::maj::MiseAJour,
+    /// La boucle principale enregistre et ferme la fenêtre.
+    pub quitter: bool,
     /// Dossiers demandés par une autre instance (boîte aux lettres).
     inbox_rx: Receiver<String>,
     /// Pour l'écoute de l'instance unique (main.rs) : chaque message = un dossier ("" = au premier plan).
@@ -657,11 +651,11 @@ pub const UPDATER: socle::update::Updater =
 
 impl Settings {
     /// `%APPDATA%\Files\settings.json` (socle : écriture atomique).
-    /// (en mode test : réglages de « FilesTest », sans mise à jour automatique)
+    /// (en mode test : réglages de « FilesTest » ; le socle n'y cherche aucune mise à jour)
     pub fn load() -> Settings {
         let mut s: Settings = socle::settings::load(app_name());
-        if socle::testmode::enabled() {
-            s.auto_update = false;
+        if let Some(auto) = s.auto_update.take() {
+            s.maj.auto = auto;
         }
         s
     }
@@ -743,7 +737,6 @@ impl App {
         // plus de sondage, le thread du socle dort dans le tube nommé (0 % CPU au repos).
         let (inbox_tx, inbox_rx) = unbounded();
 
-        let (utx, urx) = unbounded();
         let (atx, arx) = unbounded();
         let (filter_hist, addr_hist, palette_recent) = (s.filter_history.clone(), s.addr_history.clone(), s.palette_recent.clone());
         let (pftx, pfrx) = unbounded();
@@ -783,11 +776,8 @@ impl App {
             settings_checked: Instant::now(),
             recents_seen: 0,
             recents_loaded_at: Instant::now(),
-            update: None,
-            update_busy: None,
-            installation: Default::default(),
-            update_tx: utx,
-            update_rx: urx,
+            maj: socle::ui::maj::MiseAJour::new(UPDATER, s.maj.clone()),
+            quitter: false,
             inbox_rx,
             inbox_tx,
             bring_front: false,
@@ -857,7 +847,7 @@ impl App {
             ctx: ctx.clone(),
         };
 
-        let arg = arg_path(std::env::args().skip(1)).map(PathBuf::from).filter(|p| p.exists());
+        let arg = arg_path(socle::update::arguments()).map(PathBuf::from).filter(|p| p.exists());
         // Un fichier : ouvrir son dossier et le sélectionner.
         let show = arg.as_ref().filter(|p| p.is_file()).cloned();
         let arg = arg.and_then(|p| if p.is_file() { p.parent().map(PathBuf::from) } else { Some(p) });
@@ -892,10 +882,6 @@ impl App {
         #[cfg(windows)]
         if !socle::testmode::enabled() {
             std::thread::spawn(winx::default_explorer::renommer_run);
-        }
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        if app.s.auto_update && now - app.s.last_update_check > 24 * 3600 {
-            app.start_update_check(false);
         }
         // Plantage depuis la dernière fois ? On le signale une fois (socle::crash).
         if let Some(msg) = socle::crash::pending_toast(app_name(), APP) {
@@ -1899,7 +1885,18 @@ impl App {
 
     /// Appelé à chaque image, avant le dessin.
     pub fn tick(&mut self) {
-        self.process_updates();
+        if self.maj.debut(&self.ctx) {
+            self.s.maj = self.maj.reglages.clone();
+            self.saver.touch();
+        }
+        if self.maj.terminee() {
+            // La nouvelle version tourne : on se ferme, après la copie en cours s'il y en a une.
+            if crate::occupe::en_cours() {
+                self.ctx.request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.quitter = true;
+            }
+        }
         self.refresh_filter_candidates();
         // Le lecteur n'a pas répondu à un aperçu rapide : aperçu intégré, sans message d'erreur.
         while let Ok(p) = self.preview_fallback_rx.try_recv() {
@@ -2813,12 +2810,10 @@ impl App {
                 }
             }
             Action::NativeMenu(v) => self.native_menu = Some(v),
-            Action::CheckUpdate => self.start_update_check(true),
-            Action::InstallUpdate => {
-                if let Some(r) = &self.update {
-                    let ctx = self.ctx.clone();
-                    self.installation.lancer(&UPDATER, r, move || ctx.request_repaint());
-                }
+            Action::CheckUpdate => {
+                // (la réponse s'affiche dans le bloc, en haut d'Apparence)
+                self.maj.chercher(&self.ctx);
+                self.apparence_ouverte = true;
             }
             Action::OpenInViewer(mut v) => {
                 // (sélection mêlée : seulement ce que Viewer sait lire)
@@ -2901,31 +2896,6 @@ impl App {
             self.toast(tr!("L’Explorateur Windows est de nouveau l’explorateur par défaut"), false);
         }
         self.is_default = winx::default_explorer::is_enabled();
-    }
-
-    pub fn start_update_check(&mut self, manual: bool) {
-        self.s.last_update_check = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        self.update_busy = Some(tr!(socle::i18n::txt::MAJ_VERIF));
-        let (tx, ctx) = (self.update_tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let res = UPDATER.check();
-            let _ = tx.send(UpdateMsg::Checked { manual, res });
-            ctx.request_repaint();
-        });
-    }
-
-    fn process_updates(&mut self) {
-        while let Ok(m) = self.update_rx.try_recv() {
-            self.update_busy = None;
-            match m {
-                UpdateMsg::Checked { manual, res } => match res {
-                    Ok(Some(r)) => self.update = Some(r),
-                    Ok(None) if manual => self.toast(tr!("Tu as la dernière version ({v})", v = env!("CARGO_PKG_VERSION")), false),
-                    Err(e) if manual => self.toast(tr!("Vérification impossible : {e}", e = e), true),
-                    _ => {}
-                },
-            }
-        }
     }
 
     pub fn cancel_ops(&self) {

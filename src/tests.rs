@@ -255,7 +255,6 @@ fn bench_affichage() {
     let s = crate::app::Settings {
         tabs: vec![d.clone()],
         global_index: false,
-        auto_update: false,
         folder_sizes: false,
         ..Default::default()
     };
@@ -536,7 +535,7 @@ fn capture_passes() {
     git_t(&d, &["commit", "-q", "-m", "init"]);
     let root = PathBuf::from(git_t(&d, &["rev-parse", "--show-toplevel"]).trim().replace('/', "\\"));
     for dark in [false, true] {
-        let s = crate::app::Settings { tabs: vec![d.clone()], dev: true, dark: Some(dark), global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+        let s = crate::app::Settings { tabs: vec![d.clone()], dev: true, dark: Some(dark), global_index: false, folder_sizes: false, ..Default::default() };
         let r2 = root.clone();
         let d2 = d.clone();
         let mut stage = 0;
@@ -663,7 +662,7 @@ fn capture_recents() {
     std::thread::sleep(std::time::Duration::from_millis(400));
     // Les autres fichiers viennent d'un « index » de test.
     let ix = std::sync::Arc::new(std::sync::RwLock::new(crate::index::scan_dir_for_test(&d)));
-    let s = crate::app::Settings { tabs: vec![crate::recents::path()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![crate::recents::path()], global_index: false, folder_sizes: false, ..Default::default() };
     let mut live = Some(live);
     capture_png(
         &outdir.join("recents.png"),
@@ -764,7 +763,7 @@ fn capture_carte() {
         std::fs::write(&p, vec![0u8; n]).unwrap();
     }
     for dark in [false, true] {
-        let s = crate::app::Settings { tabs: vec![d.clone()], space_map: true, dark: Some(dark), preview: false, global_index: false, auto_update: false, ..Default::default() };
+        let s = crate::app::Settings { tabs: vec![d.clone()], space_map: true, dark: Some(dark), preview: false, global_index: false, ..Default::default() };
         capture_png(
             &outdir.join(format!("carte-{}.png", if dark { "sombre" } else { "clair" })),
             s,
@@ -1090,7 +1089,6 @@ fn barre_laterale_groupes_et_couleurs() {
         tabs: vec![d.clone()],
         pinned: vec![d.join("Dev"), d.join("Godot")], // anciennes épingles
         global_index: false,
-        auto_update: false,
         folder_sizes: false,
         ..Default::default()
     };
@@ -1189,7 +1187,6 @@ fn capture_places() {
                 crate::places::PinGroup { name: "Rendus".into(), paths: vec![d.join("Rendus")], collapsed: true },
             ],
             global_index: false,
-            auto_update: false,
             folder_sizes: false,
             ..Default::default()
         };
@@ -1458,7 +1455,7 @@ fn capture_synchro() {
     }
     std::fs::write(d.join("notes.sync-conflict-20261203-141520-BOBBBBB.txt"), "ligne 1\nligne 2 du PC de Bob\n").unwrap();
     for (win, name) in [(false, "synchro-barre"), (true, "synchro-conflits")] {
-        let s = crate::app::Settings { tabs: vec![d.clone()], sync: true, global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+        let s = crate::app::Settings { tabs: vec![d.clone()], sync: true, global_index: false, folder_sizes: false, ..Default::default() };
         let d2 = d.clone();
         capture_png(
             &outdir.join(format!("{name}.png")),
@@ -1680,7 +1677,7 @@ fn capture_partage() {
     let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()));
     let d = tmpdir("capture-partage");
     for (name, step) in [("partage-formulaire", 0), ("partage-lien", 1)] {
-        let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, ..Default::default() };
+        let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, ..Default::default() };
         capture_png(&outdir.join(format!("{name}.png")), s, 1100, 700, move |app, n| {
             if n == 0 {
                 app.share.win = Some(ShareWin::New {
@@ -1705,7 +1702,7 @@ fn capture_telephone() {
     let d = tmpdir("capture-telephone");
     std::fs::write(d.join("photo-vacances.jpg"), b"x").unwrap();
     for (name, envoi) in [("telephone-envoi", true), ("telephone-reception", false)] {
-        let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, ..Default::default() };
+        let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, ..Default::default() };
         let d2 = d.clone();
         capture_png(&outdir.join(format!("{name}.png")), s, 1100, 760, move |app, n| {
             if n == 0 {
@@ -1843,7 +1840,6 @@ fn capture_habillage() {
         preview: true,
         pin_groups: vec![crate::places::PinGroup { name: "Projets".into(), paths: vec![PathBuf::from(r"C:\Dev\socle"), PathBuf::from(r"C:\Dev\explorateur")], collapsed: false }],
         global_index: false,
-        auto_update: false,
         folder_sizes: false,
         apparence,
         ..Default::default()
@@ -2001,7 +1997,7 @@ fn tri_par_date_melange_et_retenu_par_dossier() {
     let d = tmpdir("tri-date");
     arbre_dates(&d);
     let ctx = egui::Context::default();
-    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, ..Default::default() };
     let mut app = crate::app::App::new(&ctx, s);
     // date de A = celle de recent.txt, arrivée en arrière-plan
     tourner(&ctx, &mut app, |a| a.tab().entries.iter().any(|e| e.name == "A" && a.date_of(e).is_some_and(|t| t.elapsed().unwrap_or_default().as_secs() < 3600)));
@@ -2043,7 +2039,7 @@ fn afficher_dans_le_dossier_selectionne_et_defile() {
         std::fs::write(many.join(format!("f{i:03}.txt")), b"x").unwrap();
     }
     let ctx = egui::Context::default();
-    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, preview: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, preview: false, ..Default::default() };
     let mut app = crate::app::App::new(&ctx, s);
     tourner(&ctx, &mut app, |a| !a.tab().loading && !a.tab().entries.is_empty());
     let row = |app: &crate::app::App| {
@@ -2115,7 +2111,7 @@ fn capture_afficher() {
         std::fs::write(&p, b"x").unwrap();
         set_age(&p, 60 * (i + 3));
     }
-    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, preview: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, preview: false, ..Default::default() };
     let cible = d.join("document 40.pdf");
     let d2 = d.clone();
     capture_png(&outdir.join("afficher-dans-le-dossier.png"), s, 1200, 700, move |app, n| {
@@ -2231,7 +2227,6 @@ fn capture_doc() {
                 collapsed: false,
             }],
             global_index: false,
-            auto_update: false,
             folder_sizes: false,
             apparence,
             ..Default::default()
@@ -2326,7 +2321,7 @@ fn capture_media() {
         apparence.fond = Some(fond.clone());
         apparence.accent = socle::theme::ModeAccent::Appli;
         apparence.taille_texte = 1.0;
-        crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, quick_custom: Some(quick.clone()), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
+        crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, quick_custom: Some(quick.clone()), global_index: false, folder_sizes: false, apparence, ..Default::default() }
     };
     for (i, q) in ["", "i", "in", "inv", "invo", "invoi", "invoic", "invoice", "invoice 2", "invoice 20", "invoice 202", "invoice 2024"].iter().enumerate() {
         let q = q.to_string();
@@ -2389,7 +2384,7 @@ fn capture_media2() {
         apparence.fond = Some(fond.clone());
         apparence.accent = socle::theme::ModeAccent::Appli;
         apparence.taille_texte = 1.0;
-        crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, sort: crate::app::Sort::Modified, quick_custom: Some(quick.clone()), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
+        crate::app::Settings { langue: "en".into(), tabs: vec![dir.clone()], dark: Some(true), preview: false, sort: crate::app::Sort::Modified, quick_custom: Some(quick.clone()), global_index: false, folder_sizes: false, apparence, ..Default::default() }
     };
     let cible = dir.join("Q3 report.docx");
     for name in ["docs", "pal-phone", "phone", "pal-link", "share-form", "share-link", "vault", "appearance", "pal-empty"] {
@@ -2728,7 +2723,7 @@ fn reglages_seq(racine: &Path, onglet: &Path) -> crate::app::Settings {
     });
     apparence.accent = socle::theme::ModeAccent::Appli;
     apparence.taille_texte = 1.0;
-    crate::app::Settings { langue: "en".into(), tabs: vec![onglet.to_path_buf()], dark: Some(true), preview: false, quick_custom: Some(quick), global_index: false, auto_update: false, folder_sizes: false, apparence, ..Default::default() }
+    crate::app::Settings { langue: "en".into(), tabs: vec![onglet.to_path_buf()], dark: Some(true), preview: false, quick_custom: Some(quick), global_index: false, folder_sizes: false, apparence, ..Default::default() }
 }
 
 fn dossier_seq(p: &Path, minutes: u64) {
@@ -3100,7 +3095,7 @@ fn coffre_entree_valide_le_mot_de_passe() {
     let chemin = d.join("essai.coffre");
     let mdp = "cheval correct pile agrafe";
     let ctx = egui::Context::default();
-    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, ..Default::default() };
     let mut app = crate::app::App::new(&ctx, s);
     let attendre = |app: &mut crate::app::App, fini: &dyn Fn(&crate::app::App) -> bool| {
         let t0 = std::time::Instant::now();
@@ -3192,7 +3187,7 @@ fn ouverture_par_tous_les_chemins() {
     }
     let p = |n: &str| d.join(n);
     let ctx = egui::Context::default();
-    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, preview: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, preview: false, ..Default::default() };
     let mut app = crate::app::App::new(&ctx, s);
     app.viewer = Some(PathBuf::from(r"C:\faux\Viewer.exe"));
     tourner(&ctx, &mut app, |a| a.tab().view.len() == 5);
@@ -3259,7 +3254,7 @@ fn barre_sans_superposition() {
         for dossier in [PathBuf::from(r"C:\"), PathBuf::from(r"C:\Windows"), base.clone(), long.clone()] {
             for filtre in ["", "abc"] {
                 let ctx = egui::Context::default();
-                let mut s = crate::app::Settings { tabs: vec![dossier.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+                let mut s = crate::app::Settings { tabs: vec![dossier.clone()], global_index: false, folder_sizes: false, ..Default::default() };
                 s.apparence.taille_texte = texte;
                 let mut app = crate::app::App::new(&ctx, s);
                 app.tabs[0].filter = filtre.into();
@@ -3312,7 +3307,7 @@ fn capture_largeurs() {
     git_t(&d, &["init", "-q"]);
     for texte in [1.0f32, 1.3] {
         for (vue, w, h) in [("liste", 640, 480), ("liste", 800, 600), ("liste", 1000, 650), ("liste", 1280, 700), ("grille", 640, 480), ("dev", 1280, 700), ("dev", 800, 800), ("adresse", 1000, 600), ("court", 1280, 700), ("double", 640, 480), ("double", 1000, 600), ("dev", 640, 480), ("dev", 1000, 600), ("filtre", 640, 480), ("menu", 640, 480), ("apparence", 640, 480)] {
-            let mut s = crate::app::Settings { tabs: vec![d.clone(), base.clone()], dark: Some(true), grid: vue == "grille", dev: vue == "dev", global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+            let mut s = crate::app::Settings { tabs: vec![d.clone(), base.clone()], dark: Some(true), grid: vue == "grille", dev: vue == "dev", global_index: false, folder_sizes: false, ..Default::default() };
             s.apparence.taille_texte = texte;
             s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
             if vue == "court" {
@@ -3385,7 +3380,7 @@ fn doublons_vue_complete() {
     unsafe { std::env::set_var("SOCLE_TEST", "1") };
     let d = jeu_doublons("doublons-vue");
     let ctx = egui::Context::default();
-    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, ..Default::default() };
     let mut app = crate::app::App::new(&ctx, s);
     tourner(&ctx, &mut app, |a| a.tab().view.len() == 6);
     app.actions.push(Action::Doublons(d.clone()));
@@ -3433,7 +3428,7 @@ fn capture_doublons() {
     let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()));
     let d = jeu_doublons("Mes fichiers");
     for (vue, w, h, texte) in [("resultats", 1280, 720, 1.0f32), ("choisis", 1280, 720, 1.3), ("confirmer", 1000, 640, 1.0), ("etroit", 640, 480, 1.0), ("etroit", 640, 480, 1.3), ("carte", 1000, 640, 1.0), ("vide", 1000, 640, 1.0)] {
-        let mut s = crate::app::Settings { tabs: vec![d.clone()], dark: Some(vue != "choisis"), space_map: vue == "carte", global_index: false, auto_update: false, ..Default::default() };
+        let mut s = crate::app::Settings { tabs: vec![d.clone()], dark: Some(vue != "choisis"), space_map: vue == "carte", global_index: false, ..Default::default() };
         s.apparence.taille_texte = texte;
         s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
         let cible = if vue == "vide" { d.join("Vidéos") } else { d.clone() };
@@ -3484,7 +3479,7 @@ fn menus_taille_fixe_sans_defilement() {
         for h in [1000.0f32, crate::MIN_H] {
             for (menu, sous) in [("fichier", "Couleur"), ("dossier", "Couleur"), ("plus", ""), ("fond", ""), ("cote", "Couleur")] {
                 let ctx = egui::Context::default();
-                let mut s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, preview: false, ..Default::default() };
+                let mut s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, preview: false, ..Default::default() };
                 s.apparence.taille_texte = texte;
                 let mut app = crate::app::App::new(&ctx, s);
                 app.viewer = Some(PathBuf::from(r"C:\faux\Viewer.exe"));
@@ -3564,7 +3559,7 @@ fn raison() -> socle::update::Erreur {
 /// entier, avec sa raison et deux sorties.
 #[test]
 fn maj_jamais_silencieuse() {
-    use crate::app::{Action, UPDATER};
+    use crate::app::Action;
     use socle::update::{Etape, Etat};
     unsafe { std::env::set_var("SOCLE_TEST", "1") };
     let d = tmpdir("maj");
@@ -3572,11 +3567,11 @@ fn maj_jamais_silencieuse() {
     for texte in [1.0f32, 1.3] {
         for dev in [false, true] {
             let ctx = egui::Context::default();
-            let mut s = crate::app::Settings { tabs: vec![d.clone()], dev, global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+            let mut s = crate::app::Settings { tabs: vec![d.clone()], dev, global_index: false, folder_sizes: false, ..Default::default() };
             s.apparence.taille_texte = texte;
             let mut app = crate::app::App::new(&ctx, s);
             tourner(&ctx, &mut app, |a| a.tab().view.len() == 1);
-            app.update = Some(fausse_version());
+            app.maj.montrer(Some(fausse_version()), Etat::Repos, false);
             // le pire cas : sélection et long message dans la barre du bas
             app.actions.push(Action::SelectOnly(d.join("a.txt")));
             app.toast("un très long message ".repeat(20), true);
@@ -3597,14 +3592,15 @@ fn maj_jamais_silencieuse() {
             let dedans = |r: egui::Rect| r.left() >= 200.0 && r.right() <= crate::MIN_W && r.bottom() <= crate::MIN_H && r.top() > 100.0;
             image(&mut app);
             let b = places(&ctx, "installer")[0];
-            assert!(dedans(b) && b.width() > 60.0, "bouton {b:?}, texte {texte}");
+            assert!(dedans(b) && b.width() > 40.0 && b.height() > 16.0, "pastille {b:?}, texte {texte}");
+            assert!(places(&ctx, "maj").is_empty(), "au repos, le bandeau ne prend aucune place");
             // clic : l'avancement apparaît
             // (en mode test, le socle ne télécharge rien)
-            app.installation.montrer(&UPDATER, &fausse_version(), Etat::EnCours { etape: Etape::Telechargement, part: 0.42 });
-            image(&mut app);
-            assert!(dedans(places(&ctx, "maj")[0]) && places(&ctx, "installer").is_empty(), "avancement à la place du bouton");
+            app.maj.montrer(Some(fausse_version()), Etat::EnCours { etape: Etape::Telechargement, part: 0.42 }, false);
+            let formes = image(&mut app);
+            assert!(dedans(places(&ctx, "maj")[0]) && centre_texte(&formes, "42 %").is_some(), "avancement dans le bandeau et la pastille");
             // échec : le message reste, bien après les 5 s d'un message passager
-            app.installation.montrer(&UPDATER, &fausse_version(), Etat::Echec(raison()));
+            app.maj.montrer(Some(fausse_version()), Etat::Echec(raison()), false);
             let raison = raison().to_string();
             for _ in 0..3 {
                 let formes = image(&mut app);
@@ -3613,7 +3609,6 @@ fn maj_jamais_silencieuse() {
                 for t in [raison.as_str(), "Réessayer", "Télécharger à la main"] {
                     assert!(centre_texte(&formes, t).is_some_and(|c| r.contains(c)), "« {t} » absent, texte {texte}");
                 }
-                assert!(matches!(app.installation.etat(), Etat::Echec(_)));
             }
         }
     }
@@ -3629,19 +3624,18 @@ fn capture_menus() {
     std::fs::create_dir(d.join("Photos")).unwrap();
     std::fs::write(d.join("note.md"), b"x").unwrap();
     for (vue, w, h, texte) in [("fichier", 1280usize, 800usize, 1.0f32), ("fichier", 640, 480, 1.0), ("plus", 1280, 800, 1.0), ("plus", 640, 480, 1.0), ("fichier", 1280, 800, 1.3), ("encours", 640, 480, 1.0), ("echec", 640, 480, 1.0), ("echec", 640, 480, 1.3), ("echec", 1280, 800, 1.0), ("dispo", 640, 480, 1.3)] {
-        let mut s = crate::app::Settings { tabs: vec![d.clone()], dark: Some(true), global_index: false, auto_update: false, ..Default::default() };
+        let mut s = crate::app::Settings { tabs: vec![d.clone()], dark: Some(true), global_index: false, ..Default::default() };
         s.apparence.taille_texte = texte;
         s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
         capture_png(&outdir.join(format!("{vue}-{w}-{}.png", (texte * 100.0) as u32)), s, w, h, move |app, n| {
             if n == 3 && ["encours", "echec", "dispo"].contains(&vue) {
-                app.update = Some(fausse_version());
                 use socle::update::{Etape, Etat};
                 let etat = match vue {
                     "encours" => Etat::EnCours { etape: Etape::Telechargement, part: 0.42 },
                     "echec" => Etat::Echec(raison()),
                     _ => Etat::Repos,
                 };
-                app.installation.montrer(&crate::app::UPDATER, &fausse_version(), etat);
+                app.maj.montrer(Some(fausse_version()), etat, false);
             }
             let c = match vue {
                 "fichier" => places(&app.ctx, "ligne").last().map(|r| r.left_center() + egui::vec2(70.0, 0.0)),
@@ -3676,7 +3670,7 @@ fn capture_fond_net() {
                 if nom != "windows" && vue != "liste" {
                     continue;
                 }
-                let mut s = crate::app::Settings { tabs: vec![d.join("Photos").join("2026"), d.clone(), d.join("Documents")], dark: Some(sombre), grid: vue == "grille", space_map: vue == "carte", dev: vue == "dev", global_index: false, auto_update: false, ..Default::default() };
+                let mut s = crate::app::Settings { tabs: vec![d.join("Photos").join("2026"), d.clone(), d.join("Documents")], dark: Some(sombre), grid: vue == "grille", space_map: vue == "carte", dev: vue == "dev", global_index: false, ..Default::default() };
                 if vue != "grille" && vue != "liste" && vue != "liste2" {
                     s.active = 1;
                 }
@@ -3701,5 +3695,127 @@ fn capture_fond_net() {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Ancien choix « Mises à jour automatiques » repris une fois, puis plus jamais écrit.
+#[test]
+fn maj_ancien_reglage_repris() {
+    let mut s: crate::app::Settings = serde_json::from_str(r#"{"auto_update": false, "last_update_check": 12}"#).unwrap();
+    assert_eq!(s.auto_update, Some(false));
+    s.maj.auto = s.auto_update.take().unwrap();
+    let j = serde_json::to_string(&s).unwrap();
+    assert!(!j.contains("auto_update"));
+    assert!(!serde_json::from_str::<crate::app::Settings>(&j).unwrap().maj.auto);
+}
+
+/// Une copie demandée retient la fermeture jusqu'à sa fin ; ensuite Files se ferme.
+#[test]
+fn maj_attend_la_copie_en_cours() {
+    use socle::update::Etat;
+    let d = tmpdir("maj-copie");
+    std::fs::write(d.join("a.txt"), b"x").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = crate::app::App::new(&ctx, crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, ..Default::default() });
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 1);
+    let o = crate::occupe::Occupe::nouveau();
+    app.maj.montrer(Some(fausse_version()), Etat::Terminee, false);
+    app.tick();
+    assert!(!app.quitter, "copie en cours");
+    drop(o);
+    // (d'autres tests copient en même temps : on attend qu'ils aient fini)
+    let t = std::time::Instant::now();
+    while !app.quitter && t.elapsed().as_secs() < 60 {
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.quitter);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Vraie mise à jour, dans un dossier à part : cet exe de test, copié sous le nom de Files, se
+/// remplace par la version publiée. `ESSAI_MAJ=<dossier vide> cargo test maj_reelle -- --ignored`
+#[test]
+#[ignore]
+fn maj_reelle() {
+    let d = PathBuf::from(std::env::var("ESSAI_MAJ").expect("ESSAI_MAJ"));
+    std::fs::create_dir_all(&d).unwrap();
+    let exe = d.join("Files.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let o = std::process::Command::new(&exe).args(["tests::maj_reelle_dans_la_copie", "--exact", "--ignored", "--nocapture"]).env("ESSAI_MAJ_COPIE", "1").output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    println!("{}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
+#[ignore]
+fn maj_reelle_dans_la_copie() {
+    if std::env::var_os("ESSAI_MAJ_COPIE").is_none() {
+        return; // (seulement depuis `maj_reelle` : il remplace l'exe qui tourne)
+    }
+    let u = socle::update::Updater { current: "0.0.1", ..crate::app::UPDATER };
+    let r = u.check().unwrap().expect("une version publiée");
+    let exe = u.install(&r, &|_| {}).unwrap();
+    println!("installée : {} dans {}", r.tag, exe.display());
+}
+
+/// Toutes les vues au réglage d'apparence par défaut, clair et sombre, sur un fond clair et un fond
+/// chargé (bureau imposé, jamais le vrai), puis teinte à 0, mode fixe, bloc et pastille.
+/// `CAPTURE_DIR=… FOND_CLAIR=… FOND_CHARGE=… cargo test capture_070 -- --ignored`
+#[test]
+#[ignore]
+fn capture_070() {
+    use crate::app::Action;
+    use socle::theme::bureau::{Ajustement, Bureau, EcranBureau, RectI, imposer};
+    use socle::theme::fond::{Fond, Source};
+    use socle::update::Etat;
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    let d = jeu_doublons("Mes fichiers");
+    git_t(&d, &["init", "-q"]);
+    std::fs::write(d.join("notes.md"), "# Vacances\n\nRéserver le gîte\n").unwrap();
+    for (nom_fond, image) in [("clair", std::env::var("FOND_CLAIR").unwrap()), ("charge", std::env::var("FOND_CHARGE").unwrap())] {
+        imposer(Some(Bureau { ecrans: vec![EcranBureau { rect: RectI::new(0, 0, 2560, 1440), image: Some(image.into()) }], mode: Ajustement::Remplir, couleur: 0 }));
+        for sombre in [true, false] {
+            for vue in ["liste", "grille", "carte", "doublons", "dev", "double", "menu", "coffre", "teinte0", "fixe", "dispo", "ajour"] {
+                let mut s = crate::app::Settings { tabs: vec![d.join("Photos").join("2026"), d.clone(), d.join("Documents")], dark: Some(sombre), grid: vue == "grille", space_map: vue == "carte", dev: vue == "dev", global_index: false, ..Default::default() };
+                s.active = usize::from(!["liste", "grille"].contains(&vue));
+                s.apparence.fond = Some(Fond { source: Source::FondWindows, exact: vue == "teinte0", verre: if vue == "teinte0" { 0.0 } else { Fond::default().verre }, ..Default::default() });
+                s.apparence.vitre.fixe = vue == "fixe";
+                let (d, debut) = (d.clone(), std::time::Instant::now());
+                capture_png(&outdir.join(format!("{vue}-fond-{nom_fond}-{}.png", if sombre { "sombre" } else { "clair" })), s, 1280, 760, move |app, n| {
+                    app.hab.set_dossier_cache("FilesTest");
+                    app.hab.set_origine(Some((500, 260)));
+                    if n == 2 {
+                        match vue {
+                            "doublons" => app.actions.push(Action::Doublons(d.clone())),
+                            "double" => app.split_other = Some(0),
+                            "coffre" => {
+                                let p = d.join("Essai.coffre");
+                                let _ = std::fs::remove_file(&p);
+                                let mut c = crate::coffre::Coffre::creer(&p, "factice").unwrap();
+                                c.contenu.notes.push(crate::coffre::Note { titre: "Box Internet".into(), texte: "identifiant : exemple\nmot de passe : Factice-1234!".into() });
+                                app.coffre_montrer(Some(p));
+                                crate::coffre::installer(c);
+                            }
+                            "liste" | "grille" => app.actions.push(Action::SelectOnly(d.join(r"Photos\2026\plage.png"))),
+                            "dispo" | "ajour" => {
+                                app.maj.montrer((vue == "dispo").then(fausse_version), Etat::Repos, vue == "dispo");
+                                app.maj.reglages.derniere = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 7200;
+                                app.apparence_ouverte = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if vue == "menu" && (5..8).contains(&n) {
+                        let pos = places(&app.ctx, "ligne")[2].left_center() + egui::vec2(80.0, 0.0);
+                        let clic = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+                        *CAPTURE_EVENTS.lock().unwrap() = match n { 5 => vec![egui::Event::PointerMoved(pos)], 6 => vec![clic(true)], _ => vec![clic(false)] };
+                    }
+                }, move |a| debut.elapsed().as_secs_f32() > 2.5 && a.hab.avec_image() && a.sizes.pending_count() == 0 && a.doublons.as_ref().is_none_or(|x| x.finie()) && (vue != "dev" || a.repo.as_ref().is_some_and(|r| !r.changes.is_empty())));
+                crate::coffre::fermer();
+            }
+        }
+    }
+    imposer(None);
     let _ = std::fs::remove_dir_all(d);
 }

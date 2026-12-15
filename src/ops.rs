@@ -74,20 +74,21 @@ pub enum OpEvent {
 }
 
 pub struct Ops {
-    tx: Sender<Op>,
+    /// (chaque demande, même en attente, retient une mise à jour)
+    tx: Sender<(Op, crate::occupe::Occupe)>,
     pub rx: Receiver<OpEvent>,
     pub cancel: Arc<AtomicBool>,
 }
 
 impl Ops {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (tx, op_rx) = unbounded::<Op>();
+        let (tx, op_rx) = unbounded::<(Op, crate::occupe::Occupe)>();
         let (ev_tx, rx) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            while let Ok(op) = op_rx.recv() {
+            while let Ok((op, _occupe)) = op_rx.recv() {
                 c2.store(false, Ordering::Relaxed);
                 run(op, &ev_tx, &c2, &ctx);
                 ctx.request_repaint();
@@ -97,7 +98,7 @@ impl Ops {
     }
 
     pub fn submit(&self, op: Op) {
-        let _ = self.tx.send(op);
+        let _ = self.tx.send((op, crate::occupe::Occupe::nouveau()));
     }
 }
 
