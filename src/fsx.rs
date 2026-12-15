@@ -315,6 +315,15 @@ pub struct Found<'a> {
     pub size: u64,
     /// Dernière écriture (FILETIME : 100 ns depuis 1601).
     pub write_time: u64,
+    /// `FILE_ATTRIBUTE_*`.
+    pub attributs: u32,
+    /// Lien symbolique vers un fichier.
+    pub lien_fichier: bool,
+}
+
+/// FILETIME (centaines de ns depuis 1601) en date.
+pub fn date_filetime(t: u64) -> Option<SystemTime> {
+    t.checked_sub(116_444_736_000_000_000).map(|n| SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(n.saturating_mul(100)))
 }
 
 /// Parcourt `dir` par gros blocs (FIND_FIRST_EX_LARGE_FETCH, FindExInfoBasic : taille, date et
@@ -351,10 +360,13 @@ pub fn for_each_entry(dir: &Path, mut f: impl FnMut(&Found)) {
         if !dot {
             let attr = data.dwFileAttributes;
             let is_dir = attr & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let lien = attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 && data.dwReserved0 & 0x2000_0000 != 0;
             f(&Found {
                 name,
                 is_dir,
-                is_link: is_dir && attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 && data.dwReserved0 & 0x2000_0000 != 0,
+                is_link: is_dir && lien,
+                lien_fichier: !is_dir && lien,
+                attributs: attr,
                 size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
                 write_time: ((data.ftLastWriteTime.dwHighDateTime as u64) << 32) | data.ftLastWriteTime.dwLowDateTime as u64,
             });

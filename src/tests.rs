@@ -3349,3 +3349,113 @@ fn capture_largeurs() {
     }
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// Photos en double, une vidéo, un fichier à deux noms (lien physique) et un dossier de sauvegarde.
+fn jeu_doublons(nom: &str) -> PathBuf {
+    let d = tmpdir(nom);
+    let photo = |g: u8| {
+        let mut b = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(640, 420, |x, y| image::Rgb([(x / 3) as u8, (y / 2) as u8 ^ g, 120 + g])).write_to(&mut b, image::ImageFormat::Png).unwrap();
+        b.into_inner()
+    };
+    let ecrire = |rel: &str, b: &[u8], minutes: u64| {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b).unwrap();
+        set_age(&p, minutes);
+    };
+    for (i, n) in ["plage", "montagne", "anniversaire"].iter().enumerate() {
+        let b = photo(i as u8 * 40);
+        ecrire(&format!(r"Photos\2026\{n}.png"), &b, 60 * 24 * (30 + i as u64));
+        ecrire(&format!(r"Sauvegarde du vieux PC\Images\{n}.png"), &b, 60 * 24 * 400);
+        if i == 0 {
+            ecrire(r"Bureau\une photo de plage avec un nom vraiment très long pour vérifier la coupe (copie).png", &b, 90);
+        }
+    }
+    let film: Vec<u8> = (0..9_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    ecrire(r"Vidéos\film de vacances.mp4", &film, 5000);
+    ecrire(r"Téléchargements\film de vacances.mp4", &film, 200);
+    ecrire(r"Documents\contrat.txt", &vec![b'c'; 40_000], 300);
+    ecrire(r"Documents\contrat (1).txt", &vec![b'c'; 40_000], 200);
+    std::fs::hard_link(d.join(r"Documents\contrat.txt"), d.join(r"Documents\contrat-lien.txt")).unwrap();
+    d
+}
+
+#[test]
+fn doublons_vue_complete() {
+    use crate::app::{Action, Confirm};
+    use crate::doublons::Garder;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let d = jeu_doublons("doublons-vue");
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, auto_update: false, folder_sizes: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 6);
+    app.actions.push(Action::Doublons(d.clone()));
+    tourner(&ctx, &mut app, |a| a.doublons.as_ref().is_some_and(|x| x.finie() && x.groupes.len() == 5));
+    assert!(app.doublons_visibles());
+    // Suppr et Ctrl+A ne touchent pas la liste cachée
+    app.actions.push(Action::SelectOnly(d.join("Photos")));
+    image_avec(&ctx, &mut app, vec![]);
+    image_avec(&ctx, &mut app, vec![touche(egui::Key::Delete, true)]);
+    image_avec(&ctx, &mut app, vec![touche(egui::Key::Delete, false)]);
+    assert!(app.progress.is_none() && d.join("Photos").exists());
+    // « ouvrir l'emplacement » : dossier ouvert, fichier montré, résultats gardés
+    let film = d.join(r"Vidéos\film de vacances.mp4");
+    app.actions.push(Action::ShowInFolder(film.clone()));
+    tourner(&ctx, &mut app, |a| a.tab().selected.contains(&film) && !a.tab().loading);
+    assert!(!app.doublons_visibles() && app.tab().path == d.join("Vidéos"));
+    let v = app.doublons.as_mut().unwrap();
+    assert_eq!(v.groupes.len(), 5);
+    // fichiers partis à la Corbeille : leur groupe disparaît ; les autres restent
+    v.visible = true;
+    v.groupes.iter_mut().for_each(|g| g.garder(&Garder::Ancien));
+    let partis: Vec<PathBuf> = v.groupes.iter().flat_map(|g| &g.fichiers).filter(|f| f.coche && f.nom().ends_with(".mp4")).map(|f| f.chemin()).collect();
+    assert_eq!(partis.len(), 1);
+    v.retirer(&partis.iter().collect());
+    assert_eq!(v.groupes.len(), 4);
+    image_avec(&ctx, &mut app, vec![]);
+    // rien ne part sans confirmation, et Échap ferme la vue
+    assert!(app.confirm.is_none());
+    app.confirm = Some(Confirm::Doublons { lots: vec![], n: 1, octets: 5 });
+    image_avec(&ctx, &mut app, vec![]);
+    app.confirm = None;
+    image_avec(&ctx, &mut app, vec![touche(egui::Key::Escape, true)]);
+    assert!(!app.doublons_visibles());
+    assert!(film.exists() && d.join(r"Téléchargements\film de vacances.mp4").exists());
+    drop(app);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Captures de la vue « Doublons ». `CAPTURE_DIR=… CAPTURE_LANG=en cargo test capture_doublons -- --ignored`
+#[test]
+#[ignore]
+fn capture_doublons() {
+    use crate::app::{Action, Confirm};
+    use crate::doublons::Garder;
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()));
+    let d = jeu_doublons("Mes fichiers");
+    for (vue, w, h, texte) in [("resultats", 1280, 720, 1.0f32), ("choisis", 1280, 720, 1.3), ("confirmer", 1000, 640, 1.0), ("etroit", 640, 480, 1.0), ("etroit", 640, 480, 1.3), ("carte", 1000, 640, 1.0), ("vide", 1000, 640, 1.0)] {
+        let mut s = crate::app::Settings { tabs: vec![d.clone()], dark: Some(vue != "choisis"), space_map: vue == "carte", global_index: false, auto_update: false, ..Default::default() };
+        s.apparence.taille_texte = texte;
+        s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
+        let cible = if vue == "vide" { d.join("Vidéos") } else { d.clone() };
+        capture_png(&outdir.join(format!("doublons-{vue}-{w}-{}.png", (texte * 100.0) as u32)), s, w, h, move |app, n| {
+            if n == 2 && vue != "carte" {
+                app.actions.push(Action::Doublons(cible.clone()));
+            }
+            let Some(x) = app.doublons.as_mut().filter(|x| x.finie()) else { return };
+            if vue != "resultats" && x.groupes.iter().all(|g| g.coches() == 0) {
+                x.groupes.iter_mut().for_each(|g| g.garder(&Garder::Ancien));
+                x.retirer(&Default::default());
+            }
+            if x.focus.is_none() {
+                x.focus = x.groupes.iter().flat_map(|g| &g.fichiers).find(|f| f.nom().starts_with("plage")).and_then(|f| crate::fsx::Entry::stat(&f.chemin()));
+            }
+            if vue == "confirmer" && app.confirm.is_none() {
+                app.confirm = Some(Confirm::Doublons { lots: vec![], n: 6, octets: 9_400_000 });
+            }
+        }, |a| vue == "carte" || a.doublons.as_ref().is_some_and(|x| x.finie()));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}

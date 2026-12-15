@@ -190,6 +190,10 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   isn't running (measured on Windows 11).
   Not redirected: an app that runs `explorer.exe <path>` (or `explorer /select,…`) itself still gets Windows Explorer.
 - Single window: launching it again opens a tab in the existing window (named pipe, < 1 ms, no polling)
+- **Duplicate finder** (right-click a folder or a drive, or from the disk space map): same size, then start and end, then
+  full SHA-256. Runs in the background at low priority, results appear as they come. Hard links, junctions, online-only
+  OneDrive files, vaults and system folders are handled. Copies only ever go to the Recycle Bin, after a last byte-by-byte
+  comparison, and one copy is always kept. 300,000 files (3.4 GB): 36–57 s, 81 MB of memory at most
 - Web pages (`.html`, `.htm`, `.mht`…) always open in your default browser. Media, images, PDF, Word, Markdown and code open
   in Viewer when it is installed and enabled; everything else opens in its default Windows app
 - Pairs with [Lecteur universel](https://github.com/Desarrh/lecteur-universel): double-click media and documents to open them
@@ -255,6 +259,7 @@ Shared code (theme, icons, widgets, image decoders, settings, single instance, s
 | `src/winx.rs` | Windows clipboard, drag out, shell menu, default explorer |
 | `src/shellwin.rs` | Shell window registration (*Show in folder* from other apps) |
 | `src/fsx.rs` | Directory reading, file types, the one list of noisy folders |
+| `src/doublons.rs`, `src/doublons_ui.rs` | Duplicate finder (search, checks before the Recycle Bin, view) |
 | `src/viewer.rs` | Lecteur universel link (open, quick look, `--formats`, `--convert`) |
 | `src/tests.rs` | Unit tests, benchmarks and headless screenshots |
 

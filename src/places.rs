@@ -663,6 +663,10 @@ impl App {
                 acts.push(Action::Terminal(path.clone()));
                 ui.close();
             }
+            if is_dir && ui.button(tr!("Chercher les doublons")).clicked() {
+                acts.push(Action::Doublons(path.clone()));
+                ui.close();
+            }
             extra_menu(self, ui, acts);
             if is_dir {
                 self.color_menu(ui, std::slice::from_ref(path), acts);

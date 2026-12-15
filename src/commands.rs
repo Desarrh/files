@@ -45,6 +45,7 @@ impl App {
             c("liste", tr!("Afficher en liste"), tr!("Vue"), "Ctrl+1", Icon::ListView),
             c("grille", tr!("Afficher en grille (miniatures)"), tr!("Vue"), "Ctrl+2", Icon::Grid),
             c("carte", tr!("Carte de l’espace disque (ce qui prend de la place)"), tr!("Vue"), "Ctrl+3", Icon::Chart),
+            c("doublons", tr!("Chercher les doublons de ce dossier"), tr!("Outils"), "", Icon::Copy).enabled(!crate::recents::is_recents(&self.tab().path)),
             c("double-volet", tr!("Double volet"), tr!("Vue"), "F3", Icon::Panel),
             c("apercu", tr!("Aperçu plein écran"), tr!("Vue"), "Espace", Icon::Eye),
             c("volet-apercu", tr!("Volet d’aperçu"), tr!("Vue"), "", Icon::Panel),
@@ -148,6 +149,7 @@ impl App {
                 self.s.space_map = true;
                 return;
             }
+            "doublons" => Action::Doublons(cur),
             "double-volet" => Action::ToggleSplit,
             "apercu" => match self.tab().cursor.clone() {
                 Some(c) => Action::FullView(c),

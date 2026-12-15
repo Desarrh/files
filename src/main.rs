@@ -28,6 +28,8 @@ mod spacemap;
 mod synchro;
 mod synchro_ui;
 mod dates;
+mod doublons;
+mod doublons_ui;
 mod telephone;
 mod telephone_ui;
 #[cfg(test)]

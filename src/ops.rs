@@ -13,6 +13,8 @@ pub enum Op {
     Move { srcs: Vec<PathBuf>, dst: PathBuf },
     Trash(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
+    /// Doublons choisis : revérifiés, puis Corbeille seulement.
+    Doublons(Vec<crate::doublons::Lot>),
     Zip { srcs: Vec<PathBuf>, dst: PathBuf },
     Unzip { zip: PathBuf, dst: PathBuf },
     /// Conversion par le lecteur universel.
@@ -54,7 +56,7 @@ impl Op {
         match self {
             Op::Copy { .. } => tr!("Copie"),
             Op::Move { .. } => tr!("Déplacement"),
-            Op::Trash(_) => tr!("Mise à la corbeille"),
+            Op::Trash(_) | Op::Doublons(_) => tr!("Mise à la corbeille"),
             Op::Delete(_) => tr!("Suppression"),
             Op::Zip { .. } => tr!("Compression"),
             Op::Unzip { .. } => tr!("Extraction"),
@@ -199,6 +201,24 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
             }
             touched = paths;
         }
+        Op::Doublons(lots) => match crate::doublons::corbeille_possible(&lots) {
+            Err(e) => errors.push(e),
+            Ok(()) => {
+                let at = SystemTime::now();
+                let b = crate::doublons::supprimer(&lots, cancel, &progress, &|v| trash::delete_all(v).map_err(|e| e.to_string()));
+                errors = b.erreurs;
+                if b.gardes > 0 {
+                    errors.push(tr!("{n} fichier laissé en place (modifié, occupé ou introuvable depuis la recherche)|{n} fichiers laissés en place (modifiés, occupés ou introuvables depuis la recherche)", n = b.gardes));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    errors.push(tr!("Annulé").into());
+                }
+                if !b.jetes.is_empty() {
+                    undo = Some(Undo::Trashed { paths: b.jetes.clone(), at });
+                }
+                touched = b.jetes;
+            }
+        },
         Op::Convert { viewer, fmt, files } => {
             progress(0, files.len(), files.first().map(|p| p.as_path()).unwrap_or(Path::new("")));
             let (created, errs) = crate::viewer::convert(&viewer, &fmt, &files);

@@ -324,6 +324,7 @@ impl Repo {
 
 pub enum Confirm {
     Delete(Vec<PathBuf>),
+    Doublons { lots: Vec<crate::doublons::Lot>, n: usize, octets: u64 },
     Restore { rel: String, untracked: bool },
     /// Restaurer toute une passe d'agent (E1).
     BurstRestore(u64),
@@ -374,6 +375,8 @@ pub enum Action {
     Sync(crate::synchro_ui::SyncAct),
     Share(crate::partage_ui::ShareAct),
     Telephone(crate::telephone::Mode),
+    /// Chercher les fichiers identiques dans ce dossier.
+    Doublons(PathBuf),
     /// Corbeille pour des chemins précis (carte de l'espace).
     TrashPaths(Vec<PathBuf>),
     SelectAll,
@@ -574,6 +577,7 @@ pub struct App {
     /// Coffre (notes et fichiers chiffrés) : fenêtre et saisies ; le contenu est dans `coffre::OUVERT`.
     pub coffre: crate::coffre_ui::CoffreUi,
     /// Transfert avec un téléphone (fenêtre et lien en cours ; fermer arrête le lien).
+    pub doublons: Option<crate::doublons_ui::Doublons>,
     pub telephone: Option<crate::telephone_ui::TelWin>,
     /// Fenêtre principale (Windows Hello s'y rattache), 0 sans fenêtre.
     pub hwnd: isize,
@@ -793,6 +797,7 @@ impl App {
             share: Default::default(),
             coffre: Default::default(),
             telephone: None,
+            doublons: None,
             hwnd: 0,
             hab,
             apparence_ouverte: false,
@@ -1028,6 +1033,7 @@ impl App {
     }
 
     fn add_tab(&mut self, path: PathBuf) -> usize {
+        self.doublons_cacher();
         let id = self.next_id;
         self.next_id += 1;
         self.record_visit(&path);
@@ -1128,6 +1134,7 @@ impl App {
     }
 
     fn reset_tab_view(&mut self) {
+        self.doublons_cacher();
         let p = self.tab().path.clone();
         self.record_visit(&p);
         let tab = self.tab_mut();
@@ -1492,6 +1499,9 @@ impl App {
                 OpEvent::Finished { label, errors, touched, undo, moved } => {
                     self.progress = None;
                     self.follow_moves(&moved);
+                    if let Some(d) = self.doublons.as_mut() {
+                        d.retirer(&touched.iter().filter(|p| !p.exists()).collect());
+                    }
                     for p in &touched {
                         self.apply_path(p, None);
                         self.sizes.invalidate(p);
@@ -2049,6 +2059,13 @@ impl App {
         if self.goto.is_some() || self.batch.is_some() || self.palette.is_open() || self.show_help || self.saisie_raccourci() {
             return;
         }
+        // Vue « Doublons » : les raccourcis agiraient sur la liste qu'elle cache (Suppr…).
+        if self.doublons_visibles() {
+            if self.confirm.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.doublons_cacher();
+            }
+            return;
+        }
         // Ctrl+1 / Ctrl+2 : liste / grille, par la touche physique (marche aussi en AZERTY).
         if !ctx.egui_wants_keyboard_input() {
             match socle::keys::consume_ctrl_digit(&ctx) {
@@ -2372,6 +2389,7 @@ impl App {
                 }
             }
             Action::ActivateTab(i) => {
+                self.doublons_cacher();
                 if i < self.tabs.len() {
                     if self.split_other == Some(i) {
                         // onglet de l'autre volet : on passe simplement dans ce volet
@@ -2643,7 +2661,9 @@ impl App {
             Action::Sync(a) => self.sync_apply(a),
             Action::Share(a) => self.share_apply(a),
             Action::Telephone(m) => self.telephone_ouvrir(m),
+            Action::Doublons(p) => self.doublons_chercher(p, false),
             Action::ShowInFolder(p) => {
+                self.doublons_cacher();
                 if let Some(parent) = p.parent() {
                     let parent = parent.to_path_buf();
                     if !same_path(&self.tab().path, &parent) {
@@ -2838,6 +2858,7 @@ impl App {
                     self.git.send(git::Req::Restore { root: r.root.clone(), rel, untracked });
                 }
             }
+            Some(Confirm::Doublons { lots, .. }) => self.ops.submit(Op::Doublons(lots)),
             Some(Confirm::BurstRestore(id)) => self.restore_burst(id, false),
             None => {}
         }

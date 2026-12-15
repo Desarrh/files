@@ -284,24 +284,31 @@ impl App {
         // En-tête : total, état du calcul, légende
         let total = st.tree.as_ref().map(|t| t.size).unwrap_or(0);
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        let mut chercher = false;
+        // bouton et légende à droite d'abord (la légende seulement si elle tient), puis le reste, coupé
+        let large = ui.available_width() > 860.0 * self.hab.apparence.taille_texte.max(1.0);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(12.0);
-            ui.label(RichText::new(tr!("Carte de l’espace")).size(14.0).strong());
-            if st.tree.is_some() {
-                ui.label(RichText::new(fsx::human_size(total)).color(p.muted).size(12.5));
-            }
-            if pending_sizes > 0 || st.rx.is_some() {
-                ui.spinner();
-                let msg = if pending_sizes > 0 { tr!("calcul de {n} dossier…|calcul de {n} dossiers…", n = pending_sizes) } else { tr!("lecture…").into() };
-                ui.label(RichText::new(msg).color(p.muted).size(12.0));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(12.0);
+            chercher = ui.button(tr!("Chercher les doublons")).clicked();
+            if large {
+                ui.add_space(6.0);
                 for (k, label) in [(Kind::Other, tr!("Autres")), (Kind::Archive, tr!("Archives, programmes")), (Kind::Audio, "Audio"), (Kind::Video, tr!("Vidéos")), (Kind::Image, "Images"), (Kind::Folder, tr!("Dossiers"))] {
                     ui.label(RichText::new(label).size(11.5).color(p.muted));
                     let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                     ui.painter().rect_filled(r, CornerRadius::same(2), base_color(&p, k));
                     ui.add_space(6.0);
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new(tr!("Carte de l’espace")).size(14.0).strong());
+                if st.tree.is_some() {
+                    ui.label(RichText::new(fsx::human_size(total)).color(p.muted).size(12.5));
+                }
+                if pending_sizes > 0 || st.rx.is_some() {
+                    ui.spinner();
+                    let msg = if pending_sizes > 0 { tr!("calcul de {n} dossier…|calcul de {n} dossiers…", n = pending_sizes) } else { tr!("lecture…").into() };
+                    ui.add(egui::Label::new(RichText::new(msg).color(p.muted).size(12.0)).truncate());
                 }
             });
         });
@@ -309,6 +316,9 @@ impl App {
         let area = ui.available_rect_before_wrap().shrink2(vec2(10.0, 0.0));
         let area = Rect::from_min_max(area.min, pos2(area.max.x, area.max.y - 8.0));
         let resp = ui.allocate_rect(area, Sense::click());
+        if chercher {
+            self.actions.push(Action::Doublons(path.clone()));
+        }
         let Some(tree) = st.tree.as_ref() else {
             ui.painter().text(area.center(), Align2::CENTER_CENTER, tr!("Lecture du dossier…"), FontId::proportional(14.0), p.muted);
             return;
@@ -379,6 +389,10 @@ impl App {
             }
             if ui.button(tr!("Afficher dans la liste")).clicked() {
                 acts.push(Action::ShowInFolder(path.clone()));
+                ui.close();
+            }
+            if *is_dir && ui.button(tr!("Chercher les doublons")).clicked() {
+                acts.push(Action::Doublons(path.clone()));
                 ui.close();
             }
             if ui.button(tr!("Mettre à la corbeille")).clicked() {

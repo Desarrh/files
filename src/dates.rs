@@ -110,8 +110,7 @@ pub fn plus_recent(dir: &Path, fin: Instant, annule: &dyn Fn() -> bool) -> Optio
 fn lister(dir: &Path, mut f: impl FnMut(Option<SystemTime>, Option<PathBuf>)) {
     use std::os::windows::ffi::OsStringExt;
     crate::fsx::for_each_entry(dir, |e| {
-        // FILETIME : centaines de ns depuis 1601
-        let t = e.write_time.checked_sub(116_444_736_000_000_000).map(|n| SystemTime::UNIX_EPOCH + Duration::from_nanos(n.saturating_mul(100)));
+        let t = crate::fsx::date_filetime(e.write_time);
         let sous = (e.is_dir && !e.is_link).then(|| dir.join(std::ffi::OsString::from_wide(e.name)));
         f(t, sous);
     });

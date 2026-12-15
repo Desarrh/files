@@ -708,3 +708,14 @@ pub fn open_in_code(path: &Path) -> bool {
     // La bibliothèque standard échappe les arguments d'un .cmd, ou refuse s'ils sont dangereux.
     hidden_cmd("code.cmd").arg(path).spawn().is_ok()
 }
+
+/// Nombre du registre de l'utilisateur (lecture seule).
+#[cfg(windows)]
+pub fn reg_nombre(cle: &str, nom: &str) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let w = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (mut v, mut n) = (0u32, 4u32);
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w(cle).as_ptr(), w(nom).as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut _, &mut n) };
+    (r == 0).then_some(v)
+}

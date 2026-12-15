@@ -61,11 +61,17 @@ impl App {
             .frame(Frame::NONE.inner_margin(Margin { left: 0, right: marge as i8, top: marge as i8, bottom: marge as i8 }))
             .show(ui, |ui| {
                 self.draw_tabs(ui);
+                // (choisir une vue dans la barre quitte les doublons)
+                let vue = (self.s.grid, self.s.space_map, self.s.dev);
                 self.draw_toolbar(ui);
+                if vue != (self.s.grid, self.s.space_map, self.s.dev) {
+                    self.doublons_cacher();
+                }
                 // L'aperçu se retire tant que la fenêtre ne laisse pas assez de place aux fichiers.
                 let pour_fichiers = if self.split_other.is_some() { 560.0 } else { 360.0 };
                 let libre = ui.available_width() - pour_fichiers;
-                if self.s.preview && !self.s.dev && libre >= 220.0 {
+                let doublons = self.doublons_visibles();
+                if (self.s.preview && !self.s.dev || doublons) && libre >= 220.0 {
                     egui::Panel::right("preview")
                         .resizable(true)
                         .default_size(300.0 + ecart)
@@ -84,6 +90,10 @@ impl App {
                 egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                     self.verre_r(ui, ui.max_rect(), 16.0);
                     self.draw_status(ui);
+                    if doublons {
+                        self.draw_doublons(ui);
+                        return;
+                    }
                     if self.s.dev {
                         self.draw_dev(ui);
                         return;
@@ -117,6 +127,11 @@ impl App {
         let c = self.hab.cadre();
         self.hab.marquer(ui.ctx(), r, rayon);
         ui.painter().rect(r, CornerRadius::same(rayon as u8), c.fill, c.stroke, StrokeKind::Inside);
+    }
+
+    /// Texte posé sur le rouge du thème (clair en thème sombre, foncé en thème clair).
+    pub fn sur_rouge(&self) -> Color32 {
+        if self.hab.sombre() { Color32::from_rgb(0x2A, 0x10, 0x10) } else { Color32::WHITE }
     }
 
     /// Rayon d'un bloc de la maquette, à l'échelle des coins choisis (Apparence ; 12 = défaut).
@@ -781,6 +796,11 @@ impl App {
                         let ms = format!("{:.0} ms", t.load_ms.max(1.0));
                         ui.label(RichText::new(&ms).color(p.muted).size(12.0)).on_hover_text(tr!("ouvert en {ms} ms", ms = format!("{:.0}", t.load_ms.max(1.0))));
                     }
+                    if self.doublons.as_ref().is_some_and(|d| !d.visible) && ui.add(egui::Button::new(RichText::new(tr!("Doublons")).size(12.0).underline()).frame(false)).on_hover_text(tr!("Revenir à la recherche de doublons")).clicked() {
+                        if let Some(d) = self.doublons.as_mut() {
+                            d.visible = true;
+                        }
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     // (le nombre d'éléments est dans l'en-tête de la zone principale)
                     let t = self.tab();
@@ -869,6 +889,10 @@ impl App {
                 ui.close();
             }
             ui.separator();
+            if !crate::recents::is_recents(&cur) && ui.button(tr!("Chercher les doublons")).clicked() {
+                acts.push(Action::Doublons(cur.clone()));
+                ui.close();
+            }
             if !crate::recents::is_recents(&cur) && ui.button(tr!("Recevoir depuis le téléphone…")).on_hover_text(tr!("Code QR à scanner : le téléphone envoie photos et fichiers dans ce dossier, par le Wi-Fi.")).clicked() {
                 acts.push(Action::Telephone(crate::telephone::Mode::Reception(cur.clone())));
                 ui.close();
@@ -1322,6 +1346,10 @@ impl App {
                     acts.push(Action::NewTab(e.path.clone()));
                     ui.close();
                 }
+                if ui.button(tr!("Chercher les doublons")).clicked() {
+                    acts.push(Action::Doublons(e.path.clone()));
+                    ui.close();
+                }
                 if ui.button(tr!("Ouvrir un terminal ici")).clicked() {
                     acts.push(Action::Terminal(e.path.clone()));
                     ui.close();
@@ -1452,12 +1480,19 @@ impl App {
         let p = self.pal;
         let t = self.tab();
         let sel = t.selection();
-        let focus = if sel.len() == 1 {
+        let doublons = self.doublons.as_ref().filter(|d| d.visible);
+        let focus = if let Some(d) = doublons {
+            d.focus.clone()
+        } else if sel.len() == 1 {
             t.source().iter().find(|e| e.path == sel[0]).cloned()
         } else {
             None
         };
-        if sel.len() > 1 {
+        if doublons.is_some() && focus.is_none() {
+            ui.label(RichText::new(tr!("Clique sur un fichier pour le voir ici")).color(p.muted));
+            return;
+        }
+        if doublons.is_none() && sel.len() > 1 {
             let size: u64 = t.source().iter().filter(|e| t.selected.contains(&e.path)).map(|e| e.size).sum();
             ui.label(RichText::new(tr!("{n} élément sélectionné|{n} éléments sélectionnés", n = sel.len())).size(15.0).strong());
             ui.label(RichText::new(fsx::human_size(size)).color(p.muted));
@@ -2150,6 +2185,11 @@ impl App {
                 tr!("{n} élément sera supprimé sans passer par la corbeille. C’est irréversible.|{n} éléments seront supprimés sans passer par la corbeille. C’est irréversible.", n = paths.len()),
                 tr!("Supprimer"),
             ),
+            Confirm::Doublons { n, octets, .. } => (
+                tr!("Mettre les doublons à la Corbeille ?"),
+                tr!("{n} fichier ({taille}) ira à la Corbeille. Au moins une copie de chaque fichier est gardée. Juste avant, chaque fichier est comparé une dernière fois à la copie gardée ; s’il a changé, il reste en place.|{n} fichiers ({taille}) iront à la Corbeille. Au moins une copie de chaque fichier est gardée. Juste avant, chaque fichier est comparé une dernière fois à la copie gardée ; s’il a changé, il reste en place.", n = n, taille = fsx::human_size(*octets)),
+                tr!("Mettre à la Corbeille"),
+            ),
             Confirm::Restore { rel, untracked } => (
                 tr!("Annuler les changements ?"),
                 if *untracked {
@@ -2188,7 +2228,7 @@ impl App {
                 ui.label(body);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(yes).color(Color32::WHITE).strong()).fill(p.del)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(yes).color(self.sur_rouge()).strong()).fill(p.del)).clicked() {
                         answer = Some(true);
                     }
                     if ui.button(tr!("Annuler")).clicked() {
