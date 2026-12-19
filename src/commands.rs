@@ -39,6 +39,7 @@ impl App {
             c("parent", tr!("Dossier parent"), tr!("Navigation"), "Retour arrière", Icon::ArrowUp),
             c("actualiser", tr!("Actualiser"), tr!("Navigation"), "F5", Icon::Refresh),
             c("nouvel-onglet", tr!("Nouvel onglet"), tr!("Navigation"), "Ctrl+T", Icon::Plus),
+            c("nouvelle-fenetre", tr!("Nouvelle fenêtre"), tr!("Navigation"), "Ctrl+N", Icon::Open).enabled(self.s.plusieurs_fenetres),
             c("fermer-onglet", tr!("Fermer l’onglet"), tr!("Navigation"), "Ctrl+W", Icon::Close),
             c("onglet-suivant", tr!("Onglet suivant"), tr!("Navigation"), "Ctrl+Tab", Icon::ChevronRight),
             // Vue
@@ -135,6 +136,7 @@ impl App {
             "parent" => Action::Up,
             "actualiser" => Action::Refresh,
             "nouvel-onglet" => Action::NewTab(PathBuf::new()),
+            "nouvelle-fenetre" => Action::NewWindow(PathBuf::new()),
             "fermer-onglet" => Action::CloseTab(usize::MAX),
             "onglet-suivant" => Action::ActivateTab((self.active + 1) % self.tabs.len()),
             "liste" => {

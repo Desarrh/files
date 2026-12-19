@@ -62,6 +62,12 @@ pub struct Settings {
     /// Tri choisi pour chaque dossier (chemin en minuscules).
     pub sorts: HashMap<String, (Sort, bool)>,
     pub window: Option<(f32, f32)>,
+    /// Ouvrir en onglets, en fenêtres, ou les deux au choix (jamais aucun des deux).
+    pub onglets: bool,
+    pub plusieurs_fenetres: bool,
+    /// Fenêtres ouvertes en plus de la première, rouvertes au lancement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fenetres: Vec<AutreFenetre>,
     /// Dossiers visités : nombre de visites et dernière visite (secondes Unix) → « Aller à ».
     pub visits: HashMap<String, (u32, i64)>,
     pub folder_sizes: bool,
@@ -112,6 +118,9 @@ impl Default for Settings {
             asc: true,
             sorts: HashMap::new(),
             window: None,
+            onglets: true,
+            plusieurs_fenetres: true,
+            fenetres: vec![],
             visits: HashMap::new(),
             folder_sizes: true,
             filter_history: Default::default(),
@@ -127,6 +136,44 @@ impl Default for Settings {
             apparence: Default::default(),
         }
     }
+}
+
+/// Ce qui est propre à une fenêtre, pour la rouvrir telle quelle.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct AutreFenetre {
+    pub tabs: Vec<PathBuf>,
+    pub active: usize,
+    pub dev: bool,
+    pub grid: bool,
+    pub space_map: bool,
+    pub window: Option<(f32, f32)>,
+}
+
+/// Réglages propres à chaque fenêtre ; tous les autres sont communs (voir `App::changements`).
+const PROPRES: [&str; 7] = ["tabs", "active", "dev", "grid", "space_map", "window", "fenetres"];
+
+/// Fenêtre à ouvrir, demandée pendant le dessin ou par l'API (la boucle principale s'en charge).
+pub struct DemandeFenetre {
+    pub id: u64,
+    pub dossier: PathBuf,
+    pub montrer: Option<PathBuf>,
+    /// Prendre le premier plan.
+    pub devant: bool,
+}
+
+/// Numéro d'une fenêtre (stable, donné aussi par l'API).
+pub fn nouvel_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Contexte egui commun aux travaux qui survivent à une fenêtre (index, synchro) : posé par la
+/// boucle principale, il réveille la première fenêtre. Sans lui (tests) : celui de la fenêtre.
+pub static CTX_COMMUN: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+pub fn ctx_commun(ctx: &egui::Context) -> egui::Context {
+    CTX_COMMUN.get().unwrap_or(ctx).clone()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -399,6 +446,10 @@ impl Utiles {
 pub enum Action {
     Navigate(PathBuf),
     NewTab(PathBuf),
+    /// Nouvelle fenêtre sur ce dossier (vide : le dossier affiché).
+    NewWindow(PathBuf),
+    /// Sortir cet onglet dans sa propre fenêtre.
+    DetacherOnglet(usize),
     CloseTab(usize),
     ActivateTab(usize),
     /// Déplier (true) ou replier un dossier dans la liste.
@@ -620,7 +671,7 @@ pub struct App {
     preview_fallback_rx: Receiver<PathBuf>,
     pub index: Option<crate::index::Index>,
     /// Récents partout (E2) : surveillance en direct des disques fixes.
-    pub recents_live: Option<crate::recents::Live>,
+    pub recents_live: Option<std::rc::Rc<crate::recents::Live>>,
     saver: socle::settings::Saver,
     settings_hash: u64,
     settings_checked: Instant,
@@ -651,6 +702,17 @@ pub struct App {
     pub telephone: Option<crate::telephone_ui::TelWin>,
     /// Fenêtre principale (Windows Hello s'y rattache), 0 sans fenêtre.
     pub hwnd: isize,
+    /// Numéro de la fenêtre, et est-ce la première ? Elle seule enregistre les réglages, cherche les
+    /// mises à jour et suit la synchro.
+    pub id: u64,
+    pub principale: bool,
+    pub demandes_fenetres: Vec<DemandeFenetre>,
+    /// Ctrl+W sur le dernier onglet : fermer la fenêtre (si elle n'est pas la seule).
+    pub fermer: bool,
+    /// Synchro activée ou coupée depuis une autre fenêtre que la première.
+    pub sync_demandee: Option<bool>,
+    /// Les réglages ont changé depuis le dernier `changements`.
+    reglages_touches: bool,
     /// Habillage : fond, verre, palette adaptée au fond (la palette `pal` en est tirée à chaque image).
     pub hab: socle::theme::Habillage,
     /// Fenêtre « Apparence » ouverte (le dépôt d'une image y règle le fond au lieu de copier).
@@ -750,7 +812,17 @@ const LECTEUR_ABSENT: &str = "Viewer introuvable : installe-le avec Copper";
 type Git2 = git::Git;
 
 impl App {
-    pub fn new(ctx: &egui::Context, mut s: Settings) -> App {
+    pub fn new(ctx: &egui::Context, s: Settings) -> App {
+        Self::creer(ctx, s, None, vec![])
+    }
+
+    /// Une fenêtre de plus : réglages, index et récents de la première.
+    pub fn seconde(ctx: &egui::Context, premiere: &App, f: AutreFenetre) -> App {
+        let s = Settings { active: f.active, dev: f.dev, grid: f.grid, space_map: f.space_map, window: f.window, fenetres: vec![], ..premiere.s.clone() };
+        Self::creer(ctx, s, Some(premiere), f.tabs)
+    }
+
+    fn creer(ctx: &egui::Context, mut s: Settings, premiere: Option<&App>, dossiers: Vec<PathBuf>) -> App {
         // Anciennes épingles (liste unique) → groupe « Épinglés ».
         if !s.pinned.is_empty() && s.pin_groups.is_empty() {
             let paths = std::mem::take(&mut s.pinned);
@@ -881,6 +953,12 @@ impl App {
             telephone: None,
             doublons: None,
             hwnd: 0,
+            id: nouvel_id(),
+            principale: premiere.is_none(),
+            demandes_fenetres: vec![],
+            fermer: false,
+            sync_demandee: None,
+            reglages_touches: false,
             hab,
             apparence_ouverte: false,
             watch_ok: watcher.is_some(),
@@ -941,6 +1019,23 @@ impl App {
             ctx: ctx.clone(),
         };
 
+        if let Some(premiere) = premiere {
+            let mut dossiers: Vec<PathBuf> = dossiers.into_iter().filter(|p| p.is_dir() || crate::recents::is_recents(p)).collect();
+            if dossiers.is_empty() {
+                dossiers.push(dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\")));
+            }
+            dossiers.into_iter().for_each(|p| {
+                app.add_tab(p);
+            });
+            app.active = app.s.active.min(app.tabs.len() - 1);
+            app.index = premiere.index.clone();
+            app.recents_live = premiere.recents_live.clone();
+            app.is_default = premiere.is_default;
+            app.suivre_synchro(premiere);
+            app.refresh_drives();
+            app.settings_hash = settings_hash(app.settings_for_save());
+            return app;
+        }
         let arg = arg_path(socle::update::arguments()).map(PathBuf::from).filter(|p| p.exists());
         // Un fichier : ouvrir son dossier et le sélectionner.
         let show = arg.as_ref().filter(|p| p.is_file()).cloned();
@@ -961,7 +1056,7 @@ impl App {
             app.apply(Action::ShowInFolder(f));
         }
         if app.s.global_index {
-            app.index = Some(crate::index::Index::start(&ctx));
+            app.index = Some(crate::index::Index::start(&ctx_commun(&ctx)));
             app.start_recents();
         }
         app.refresh_drives();
@@ -994,8 +1089,12 @@ impl App {
             let h = settings_hash(self.settings_for_save());
             if h != self.settings_hash {
                 self.settings_hash = h;
+                self.reglages_touches = true;
                 self.saver.touch();
             }
+        }
+        if !self.principale {
+            return; // (la première fenêtre enregistre pour toutes)
         }
         if let Some(d) = self.saver.tick(app_name(), &self.s) {
             self.ctx.request_repaint_after(d);
@@ -1013,6 +1112,76 @@ impl App {
         }
         self.saver.touch();
         let _ = self.saver.flush(app_name(), &self.s);
+    }
+
+    /// Réglages communs changés dans cette fenêtre depuis l'état connu de toutes (`base`, mis à
+    /// jour). Clé par clé : deux fenêtres qui changent chacune un réglage gardent les deux.
+    pub fn changements(&mut self, base: &mut serde_json::Map<String, serde_json::Value>) -> Vec<(String, serde_json::Value)> {
+        if !std::mem::take(&mut self.reglages_touches) {
+            return vec![];
+        }
+        let Ok(serde_json::Value::Object(tout)) = serde_json::to_value(self.settings_for_save()) else { return vec![] };
+        let neufs: Vec<_> = tout.into_iter().filter(|(k, v)| !PROPRES.contains(&k.as_str()) && base.get(k) != Some(v)).collect();
+        base.extend(neufs.iter().cloned());
+        neufs
+    }
+
+    /// Reçoit les réglages changés dans une autre fenêtre (`depuis`).
+    pub fn recevoir_reglages(&mut self, neufs: &[(String, serde_json::Value)], depuis: &App) {
+        let Ok(serde_json::Value::Object(mut tout)) = serde_json::to_value(self.settings_for_save()) else { return };
+        tout.extend(neufs.iter().cloned());
+        let Ok(s) = serde_json::from_value::<Settings>(tout.into()) else { return };
+        if s.apparence != self.hab.apparence {
+            self.hab.apparence = s.apparence.clone();
+            let mode = self.hab.mode_theme();
+            self.hab.set_mode_theme(&self.ctx, mode); // (recalcule la palette)
+            self.hab.modifie(); // (déjà enregistré : ne repart pas dans l'autre sens)
+        }
+        if s.global_index != self.s.global_index {
+            self.index = depuis.index.clone();
+            self.recents_live = depuis.recents_live.clone();
+        }
+        self.filter_ac.history = s.filter_history.clone();
+        self.addr_ac.history = s.addr_history.clone();
+        self.palette.recent = s.palette_recent.clone();
+        self.maj.reglages = s.maj.clone();
+        self.is_default = depuis.is_default;
+        self.s = s;
+        for t in &mut self.tabs {
+            t.view_dirty = true;
+        }
+        self.settings_hash = settings_hash(self.settings_for_save());
+        if self.principale {
+            self.saver.touch();
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// De quoi rouvrir cette fenêtre.
+    pub fn etat_fenetre(&self, window: Option<(f32, f32)>) -> AutreFenetre {
+        let tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
+        AutreFenetre { tabs, active: self.active, dev: self.s.dev, grid: self.s.grid, space_map: self.s.space_map, window }
+    }
+
+    /// La première fenêtre vient d'être fermée : celle-ci prend sa suite.
+    pub fn succeder(&mut self, mut ancienne: App) {
+        self.principale = true;
+        let win = self.sync.win.take();
+        self.sync = std::mem::take(&mut ancienne.sync);
+        self.sync.win = win;
+        self.saver.touch();
+    }
+
+    /// Ouvrir un dossier : onglet, ou fenêtre si les onglets sont désactivés.
+    fn ouvrir_a_part(&mut self, dossier: PathBuf, montrer: Option<PathBuf>, devant: bool) -> u64 {
+        let id = nouvel_id();
+        self.demandes_fenetres.push(DemandeFenetre { id, dossier, montrer, devant });
+        id
+    }
+
+    /// Nouvelle fenêtre demandée par l'API (voir `ouvrir_a_part`).
+    pub fn fenetre_pour(&mut self, dossier: PathBuf, montrer: Option<PathBuf>, devant: bool) -> u64 {
+        self.ouvrir_a_part(dossier, montrer, devant)
     }
 
     pub fn settings_for_save(&mut self) -> &Settings {
@@ -1159,7 +1328,7 @@ impl App {
     /// Démarre la surveillance des disques pour les « Récents partout ».
     pub fn start_recents(&mut self) {
         if self.recents_live.is_none() {
-            self.recents_live = Some(crate::recents::Live::start(&crate::index::fixed_roots()));
+            self.recents_live = Some(std::rc::Rc::new(crate::recents::Live::start(&crate::index::fixed_roots())));
         }
     }
 
@@ -2114,7 +2283,8 @@ impl App {
 
     /// Appelé à chaque image, avant le dessin.
     pub fn tick(&mut self) {
-        if self.maj.debut(&self.ctx) {
+        // (recherche quotidienne : la première fenêtre ; les autres seulement dans Apparence)
+        if (self.principale || self.apparence_ouverte) && self.maj.debut(&self.ctx) {
             self.s.maj = self.maj.reglages.clone();
             self.saver.touch();
         }
@@ -2276,7 +2446,8 @@ impl App {
                 let r = i.viewport_rect().shrink(2.0);
                 i.pointer.primary_down() && i.pointer.latest_pos().map(|p| !r.contains(p)).unwrap_or(false)
             });
-            if outside {
+            // au-dessus d'une autre fenêtre posée sur celle-ci (une 2ᵉ fenêtre de Files) : dehors aussi
+            if outside || !socle::testmode::enabled() && self.ctx.input(|i| i.pointer.primary_down()) && winx::souris_ailleurs(self.hwnd) {
                 self.drag_out = Some(payload.0.clone());
                 egui::DragAndDrop::clear_payload(&self.ctx);
             }
@@ -2391,6 +2562,9 @@ impl App {
             }
             if i.consume_key(M::COMMAND, Key::T) {
                 acts.push(Action::NewTab(PathBuf::new()));
+            }
+            if self.s.plusieurs_fenetres && i.consume_key(M::COMMAND, Key::N) {
+                acts.push(Action::NewWindow(PathBuf::new()));
             }
             if i.consume_key(M::COMMAND, Key::W) {
                 acts.push(Action::CloseTab(usize::MAX));
@@ -2612,6 +2786,20 @@ impl App {
                     self.toast(tr!("Introuvable : {chemin}", chemin = p.display()), true);
                 }
             }
+            Action::NewTab(p) | Action::NewWindow(p) if !self.s.onglets => {
+                let p = if p.as_os_str().is_empty() { self.tab().path.clone() } else { p };
+                self.ouvrir_a_part(p, None, true);
+            }
+            Action::NewWindow(p) => {
+                let p = if p.as_os_str().is_empty() { self.tab().path.clone() } else { p };
+                self.ouvrir_a_part(p, None, true);
+            }
+            Action::DetacherOnglet(i) => {
+                if let Some(p) = self.tabs.get(i).map(|t| t.path.clone()).filter(|_| self.tabs.len() > 1) {
+                    self.apply(Action::CloseTab(i));
+                    self.ouvrir_a_part(p, None, true);
+                }
+            }
             Action::NewTab(p) => {
                 let p = if p.as_os_str().is_empty() { self.tab().path.clone() } else { p };
                 let i = self.add_tab(p);
@@ -2619,6 +2807,10 @@ impl App {
             }
             Action::CloseTab(i) => {
                 let i = if i == usize::MAX { self.active } else { i };
+                if self.tabs.len() == 1 {
+                    self.fermer = true; // (sans effet si c'est la seule fenêtre)
+                    return;
+                }
                 if let Some(t) = self.tabs.get(i) {
                     self.space_maps.remove(&t.id);
                 }

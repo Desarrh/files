@@ -205,27 +205,66 @@ fn secondes(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
-impl App {
-    /// Répond à une demande (fil de l'interface, fenêtre réduite comprise).
-    pub fn api(&mut self, json: &str) -> Reponse {
-        let d = match lire(json) {
-            Ok(d) => d,
-            Err(e) => return Reponse::Prete(e),
-        };
-        match d {
-            Demande::State {} => Reponse::Prete(self.api_etat()),
-            Demande::Search { query, limit } => self.api_chercher(query, limit.clamp(1, 200)),
-            Demande::Open { path, focus } => Reponse::Prete(self.api_ouvrir(path, focus, false)),
-            Demande::Reveal { path, focus } => Reponse::Prete(self.api_ouvrir(path, focus, true)),
+/// Répond à une demande (fil de l'interface, fenêtres réduites comprises). `active` : la dernière
+/// fenêtre utilisée.
+pub fn repondre_a(apps: &mut [&mut App], active: usize, json: &str) -> Reponse {
+    let d = match lire(json) {
+        Ok(d) => d,
+        Err(e) => return Reponse::Prete(e),
+    };
+    match d {
+        Demande::State {} => {
+            let windows: Vec<Value> = apps.iter_mut().enumerate().map(|(i, a)| a.api_fenetre(i == active)).collect();
+            Reponse::Prete(ok(json!({ "app": "Files", "version": env!("CARGO_PKG_VERSION"), "index": apps[0].api_index(), "windows": windows })))
         }
+        Demande::Search { query, limit } => apps[0].api_chercher(query, limit.clamp(1, 200)),
+        Demande::Open { path, focus } => Reponse::Prete(ouvrir(apps, active, path, focus, false)),
+        Demande::Reveal { path, focus } => Reponse::Prete(ouvrir(apps, active, path, focus, true)),
     }
+}
 
-    fn api_etat(&mut self) -> Value {
-        self.rattraper(); // fenêtre réduite : rien n'a été traité depuis sa dernière image
-        let index = self.index.as_ref().map(|i| {
+/// Ouvre un dossier, ou montre un élément dans le sien : l'onglet qui l'affiche déjà (fenêtre
+/// utilisée en dernier d'abord), sinon un nouvel onglet, ou une nouvelle fenêtre sans onglets. Le
+/// premier plan n'est pris que si on le demande.
+fn ouvrir(apps: &mut [&mut App], active: usize, path: PathBuf, focus: bool, montrer: bool) -> Value {
+    if est_coffre(&path) || !path.exists() {
+        return erreur("not_found", format!("not found: {}", path.display()));
+    }
+    let dossier = if montrer { path.parent().map(Path::to_path_buf) } else { Some(path.clone()) };
+    let Some(dossier) = dossier.filter(|d| d.is_dir()) else {
+        return erreur("not_a_folder", "open takes a folder; use reveal for a file");
+    };
+    let affiche = |a: &App| if same_path(&a.tab().path, &dossier) { Some(a.active) } else { a.tabs.iter().position(|t| same_path(&t.path, &dossier)) };
+    let deja = std::iter::once(active).chain(0..apps.len()).find_map(|i| Some((i, affiche(&*apps[i])?)));
+    let (i, onglet) = deja.unwrap_or((active, usize::MAX));
+    let app = &mut *apps[i];
+    let revele = montrer.then_some(path);
+    if deja.is_none() && !app.s.onglets {
+        let id = app.fenetre_pour(dossier.clone(), revele.clone(), focus);
+        return ok(json!({ "window": id, "tab": 0, "folder": dossier, "revealed": revele }));
+    }
+    if deja.is_none() {
+        app.apply(Action::NewTab(dossier.clone()));
+    } else if onglet != app.active {
+        app.apply(Action::ActivateTab(onglet));
+    }
+    if let Some(p) = &revele {
+        app.apply(Action::ShowInFolder(p.clone()));
+    }
+    app.bring_front |= focus;
+    ok(json!({ "window": app.id, "tab": app.active, "folder": dossier, "revealed": revele }))
+}
+
+impl App {
+    fn api_index(&self) -> Option<Value> {
+        self.index.as_ref().map(|i| {
             let (n, date) = i.data.read().map(|d| (d.len(), d.built)).unwrap_or((0, None));
             json!({ "files": n, "built_at": date.and_then(secondes), "scanning": i.scanning.load(std::sync::atomic::Ordering::Relaxed) })
-        });
+        })
+    }
+
+    fn api_fenetre(&mut self, active: bool) -> Value {
+        self.rattraper(); // fenêtre réduite : rien n'a été traité depuis sa dernière image
         let tabs: Vec<Value> = self
             .tabs
             .iter()
@@ -243,19 +282,14 @@ impl App {
             })
             .collect();
         let view = if self.s.space_map { "map" } else if self.s.grid { "grid" } else { "list" };
-        ok(json!({
-            "app": "Files",
-            "version": env!("CARGO_PKG_VERSION"),
-            "index": index,
-            "windows": [{
-                "id": 1,
-                "active": true,
-                "mode": if self.s.dev { "dev" } else { "desktop" },
-                "view": view,
-                "active_tab": self.active,
-                "tabs": tabs,
-            }],
-        }))
+        json!({
+            "id": self.id,
+            "active": active,
+            "mode": if self.s.dev { "dev" } else { "desktop" },
+            "view": view,
+            "active_tab": self.active,
+            "tabs": tabs,
+        })
     }
 
     fn api_chercher(&self, query: String, limit: usize) -> Reponse {
@@ -294,30 +328,6 @@ impl App {
             ok(json!({ "query": query, "results": results }))
         }))
     }
-
-    /// Ouvre un dossier, ou montre un élément dans le sien : l'onglet qui l'affiche déjà, sinon un
-    /// nouveau. Le premier plan n'est pris que si on le demande.
-    fn api_ouvrir(&mut self, path: PathBuf, focus: bool, montrer: bool) -> Value {
-        let absent = |p: &Path| erreur("not_found", format!("not found: {}", p.display()));
-        if est_coffre(&path) || !path.exists() {
-            return absent(&path);
-        }
-        let dossier = if montrer { path.parent().map(Path::to_path_buf) } else { Some(path.clone()) };
-        let Some(dossier) = dossier.filter(|d| d.is_dir()) else {
-            return erreur("not_a_folder", "open takes a folder; use reveal for a file");
-        };
-        if !same_path(&self.tab().path, &dossier) {
-            match self.tabs.iter().position(|t| same_path(&t.path, &dossier)) {
-                Some(i) => self.apply(Action::ActivateTab(i)),
-                None => self.apply(Action::NewTab(dossier.clone())),
-            }
-        }
-        if montrer {
-            self.apply(Action::ShowInFolder(path.clone()));
-        }
-        self.bring_front |= focus;
-        ok(json!({ "window": 1, "tab": self.active, "folder": dossier, "revealed": montrer.then_some(path) }))
-    }
 }
 
 #[cfg(test)]
@@ -329,6 +339,10 @@ mod tests {
             Reponse::Prete(v) => v,
             Reponse::Suite(f) => f(),
         }
+    }
+
+    fn seule(app: &mut App, json: &str) -> Reponse {
+        repondre_a(&mut [app], 0, json)
     }
 
     fn appli(d: &Path) -> App {
@@ -358,32 +372,32 @@ mod tests {
         attendre(&mut app);
         let dem = |v: Value| v.to_string();
 
-        let v = prete(app.api(r#"{"cmd":"state"}"#));
+        let v = prete(seule(&mut app, r#"{"cmd":"state"}"#));
         assert_eq!((code_de(&v), &v["schema"]), (0, &json!(1)), "{v}");
         assert_eq!(v["windows"][0]["tabs"][0]["path"], json!(d));
         assert!(v["index"].is_null());
 
         // ouvrir deux fois : un seul onglet de plus
         for _ in 0..2 {
-            let v = prete(app.api(&dem(json!({ "cmd": "open", "path": sous }))));
+            let v = prete(seule(&mut app, &dem(json!({ "cmd": "open", "path": sous }))));
             assert_eq!((code_de(&v), &v["tab"]), (0, &json!(1)), "{v}");
         }
         assert_eq!(app.tabs.len(), 2);
         assert!(!app.bring_front, "le premier plan n'est pas pris sans qu'on le demande");
 
-        let v = prete(app.api(&dem(json!({ "cmd": "reveal", "path": sous.join("été.txt") }))));
+        let v = prete(seule(&mut app, &dem(json!({ "cmd": "reveal", "path": sous.join("été.txt") }))));
         assert_eq!(code_de(&v), 0, "{v}");
         attendre(&mut app);
-        let v = prete(app.api(r#"{"cmd":"state"}"#));
+        let v = prete(seule(&mut app, r#"{"cmd":"state"}"#));
         assert_eq!(v["windows"][0]["tabs"][1]["selection"], json!([sous.join("été.txt")]), "{v}");
 
         // le coffre : introuvable, jamais dans la sélection
         for cmd in ["open", "reveal"] {
-            let v = prete(app.api(&dem(json!({ "cmd": cmd, "path": sous.join("prive.coffre") }))));
+            let v = prete(seule(&mut app, &dem(json!({ "cmd": cmd, "path": sous.join("prive.coffre") }))));
             assert_eq!(v["error"]["code"], "not_found");
         }
         app.apply(Action::SelectAll);
-        let v = prete(app.api(r#"{"cmd":"state"}"#));
+        let v = prete(seule(&mut app, r#"{"cmd":"state"}"#));
         assert_eq!(v["windows"][0]["tabs"][1]["selection_count"], 1, "{v}");
         assert!(!v.to_string().contains("coffre"), "{v}");
 
@@ -397,7 +411,7 @@ mod tests {
             (r#"{"cmd":"search","query":"x"}"#.into(), "bad_request", 2),
             (r#"{"cmd":"search","query":"xyz"}"#.into(), "index_off", 1),
         ] {
-            let v = prete(app.api(&j));
+            let v = prete(seule(&mut app, &j));
             assert_eq!((v["error"]["code"].as_str(), code_de(&v)), (Some(code), sortie), "{j} → {v}");
         }
         let _ = std::fs::remove_dir_all(d);
@@ -420,5 +434,26 @@ mod tests {
         let v = json!("été 🎉 \\ \"");
         assert!(ascii(&v.to_string()).is_ascii());
         assert_eq!(serde_json::from_str::<Value>(&ascii(&v.to_string())).unwrap(), v);
+    }
+
+    /// Deux fenêtres : celle qui montre déjà le dossier sert ; sans onglets, une nouvelle est demandée.
+    #[test]
+    fn plusieurs_fenetres() {
+        let d = std::env::temp_dir().join(format!("files-api-fen-{}", std::process::id()));
+        for n in ["a", "b", "c"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
+        let mut un = appli(&d.join("a"));
+        let mut deux = App::seconde(&egui::Context::default(), &un, crate::app::AutreFenetre { tabs: vec![d.join("b")], ..Default::default() });
+        let dem = |un: &mut App, deux: &mut App, v: Value| prete(repondre_a(&mut [un, deux], 0, &v.to_string()));
+        let v = dem(&mut un, &mut deux, json!({ "cmd": "state" }));
+        assert_eq!((v["windows"].as_array().unwrap().len(), &v["windows"][0]["active"], &v["windows"][1]["active"]), (2, &json!(true), &json!(false)));
+        let v = dem(&mut un, &mut deux, json!({ "cmd": "open", "path": d.join("b") }));
+        assert_eq!((v["window"].as_u64(), un.tabs.len(), deux.tabs.len()), (Some(deux.id), 1, 1), "{v}");
+        un.s.onglets = false;
+        let v = dem(&mut un, &mut deux, json!({ "cmd": "open", "path": d.join("c"), "focus": true }));
+        let f = un.demandes_fenetres.pop().expect("fenêtre demandée");
+        assert_eq!((v["window"].as_u64(), f.devant, &f.dossier, un.tabs.len()), (Some(f.id), true, &d.join("c"), 1));
+        let _ = std::fs::remove_dir_all(d);
     }
 }

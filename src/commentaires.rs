@@ -93,7 +93,8 @@ pub fn demande(root: &Path, liste: &[Remarque]) -> String {
 
 impl Remarques {
     pub fn commencer(&mut self, r: Remarque) {
-        let texte = self.saisie.take().map(|s| s.texte).unwrap_or_default();
+        // (autres lignes choisies : le texte déjà tapé reste)
+        let texte = self.saisie.take().map_or(r.texte.clone(), |s| s.texte);
         self.saisie = Some(Remarque { texte, ..r });
         self.frais = true;
     }

@@ -701,7 +701,7 @@ fn capture_recents() {
         move |app, n| {
             if n == 0 {
                 app.s.global_index = true; // sans lancer le vrai index
-                app.recents_live = live.take();
+                app.recents_live = live.take().map(std::rc::Rc::new);
                 app.index = Some(crate::index::Index { data: ix.clone(), scanning: Default::default() });
                 app.actions.push(crate::app::Action::Refresh);
             }
@@ -4071,10 +4071,10 @@ fn image_neuve(ctx: &egui::Context, app: &mut crate::app::App, events: Vec<egui:
 
 fn clic_en(ctx: &egui::Context, app: &mut crate::app::App, pos: egui::Pos2, modifiers: egui::Modifiers) {
     let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
-    image_neuve(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    image_neuve(ctx, app, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(pos)]);
     image_neuve(ctx, app, vec![b(true)]);
     image_neuve(ctx, app, vec![b(false)]);
-    image_neuve(ctx, app, vec![]);
+    image_neuve(ctx, app, vec![egui::Event::ModifiersChanged(Default::default())]);
 }
 
 #[test]
@@ -4152,7 +4152,7 @@ fn dossiers_deplies() {
 
 /// Dépôt inventé avec deux arbres de travail et des changements en cours.
 fn depot_arbres(nom: &str) -> (PathBuf, PathBuf) {
-    let base = tmpdir(nom);
+    let base = tmpdir(nom).join("Dev").join("Projets");
     let d = base.join("boutique");
     std::fs::create_dir_all(d.join("src")).unwrap();
     git_t(&d, &["init", "-q", "-b", "main"]);
@@ -4249,6 +4249,74 @@ fn remarques_a_la_souris() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Deux fenêtres : réglages communs fusionnés clé par clé, le reste propre à chacune ; succession
+/// quand la première se ferme ; onglets et fenêtres au choix.
+#[test]
+fn plusieurs_fenetres() {
+    use crate::app::{Action, App, AutreFenetre, Settings};
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let d = tmpdir("fenetres");
+    for n in ["a", "b"] {
+        std::fs::create_dir_all(d.join(n)).unwrap();
+    }
+    let (c1, c2) = (egui::Context::default(), egui::Context::default());
+    let mut un = App::new(&c1, Settings { tabs: vec![d.join("a")], global_index: false, folder_sizes: false, ..Default::default() });
+    let mut deux = App::seconde(&c2, &un, AutreFenetre { tabs: vec![d.join("b")], grid: true, ..Default::default() });
+    assert!(un.principale && !deux.principale && un.id != deux.id);
+    assert!(deux.s.grid && !un.s.grid && !deux.s.folder_sizes, "vue propre, réglages communs");
+    let serde_json::Value::Object(mut base) = serde_json::to_value(un.settings_for_save()).unwrap() else { unreachable!() };
+    // laisse passer la seconde entre deux relevés des réglages
+    let relever = |ctx: &egui::Context, a: &mut App| {
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+        image_avec(ctx, a, vec![]);
+    };
+    relever(&c1, &mut un);
+    let _ = un.changements(&mut base);
+    // chacune change un réglage au même moment : les deux restent, des deux côtés
+    un.s.show_hidden = true;
+    deux.s.use_viewer = false;
+    deux.s.dev = true;
+    deux.s.apparence.theme = Some(socle::theme::ModeTheme::Clair);
+    deux.hab.apparence = deux.s.apparence.clone();
+    relever(&c1, &mut un);
+    image_avec(&c2, &mut deux, vec![]);
+    let n = un.changements(&mut base);
+    deux.recevoir_reglages(&n, &un);
+    // (la 2ᵉ avait déjà son propre changement en attente)
+    deux.s.use_viewer = false;
+    relever(&c2, &mut deux);
+    let n = deux.changements(&mut base);
+    assert!(n.iter().any(|k| k.0 == "use_viewer") && !n.iter().any(|k| k.0 == "dev" || k.0 == "tabs"), "{n:?}");
+    un.recevoir_reglages(&n, &deux);
+    assert!(un.s.show_hidden && deux.s.show_hidden && !un.s.use_viewer && !deux.s.use_viewer);
+    assert!(!un.s.dev && deux.s.dev && un.tab().path == d.join("a"), "la vue et le dossier restent à chacune");
+    assert_eq!(un.hab.apparence.theme, Some(socle::theme::ModeTheme::Clair), "thème suivi");
+    // plus rien à dire : pas d'aller-retour sans fin
+    relever(&c1, &mut un);
+    assert!(un.changements(&mut base).is_empty());
+
+    // deux actifs : Ctrl+N et « nouvelle fenêtre » ; un onglet sort de la fenêtre
+    un.apply(Action::NewWindow(PathBuf::new()));
+    un.apply(Action::NewTab(d.join("b")));
+    un.apply(Action::DetacherOnglet(1));
+    let v: Vec<PathBuf> = un.demandes_fenetres.drain(..).map(|f| f.dossier).collect();
+    assert_eq!((v, un.tabs.len()), (vec![d.join("a"), d.join("b")], 1));
+    image_neuve(&c1, &mut un, vec![]);
+    assert_eq!(places(&c1, "onglet").len(), 1);
+    // sans onglets : plus de barre, un « nouvel onglet » devient une fenêtre
+    un.s.onglets = false;
+    un.apply(Action::NewTab(d.join("b")));
+    assert_eq!((un.tabs.len(), un.demandes_fenetres.len()), (1, 1));
+    image_neuve(&c1, &mut un, vec![]);
+    assert!(places(&c1, "onglet").is_empty());
+    un.apply(Action::CloseTab(usize::MAX));
+    assert!(un.fermer);
+    // la première se ferme : la seconde enregistre à sa place
+    deux.succeder(un);
+    assert!(deux.principale);
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Captures de la vague 3. `CAPTURE_DIR=… FOND=<image> cargo test capture_vague3 -- --ignored`
 #[test]
 #[ignore]
@@ -4304,6 +4372,18 @@ fn capture_vague3() {
                 }, |app| !app.tab().loading);
             }
         }
+        for (v, onglets) in [("fenetres-menu", true), ("fenetres-sans-onglets", false)] {
+            if voulu.is_empty() || voulu == v {
+                // clic sur « … » : le menu et ses deux cases
+                capture_png(&nom(v), Settings { tabs: vec![d.clone()], onglets, ..base_s() }, 1280, 860, |app, n| {
+                    let place = places(&app.ctx, "plus").last().map(|r| r.center());
+                    if let (true, Some(pos)) = (onglets, place) {
+                        let clic = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                        *CAPTURE_EVENTS.lock().unwrap() = match n { 4 => vec![egui::Event::PointerMoved(pos)], 5 => vec![clic(true)], 6 => vec![clic(false)], _ => vec![] };
+                    }
+                }, |app| !app.tab().loading && app.sizes.map.len() > 3);
+            }
+        }
         if voulu.is_empty() || voulu == "fichier-utilise" {
             capture_png(&nom("fichier-utilise"), Settings { tabs: vec![d.clone()], ..base_s() }, 1280, 800, |app, n| if n == 3 {
                 app.blocage = Some(Box::new(crate::bloque::Blocage { fichiers: vec![d.join("Budget 2026.xlsx")], programmes: vec!["Microsoft Excel".into()], reprise: crate::ops::Op::Trash(vec![]) }));
@@ -4315,8 +4395,10 @@ fn capture_vague3() {
             let ancien = std::fs::read_to_string(&f).unwrap();
             let neuf = ancien.replace("        let mut t = 0.0;\n        for a in &self.articles {\n            t = t + a.prix;\n        }\n        t\n", "        self.articles.iter().map(|a| a.prix * a.quantite as f64).sum()\n    }\n\n    pub fn vider(&mut self) {\n        self.articles = Vec::new();\n");
             let mut etape = 0;
+            let fini = std::cell::Cell::new(false);
             capture_png(&nom("dev-remarques"), Settings { tabs: vec![depot.clone()], dev: true, ..base_s() }, 1440, 900, |app, _| {
                 let Some(root) = app.repo.as_ref().map(|r| r.root.clone()) else { return };
+                fini.set(etape > 12);
                 if etape == 0 && app.bursts.snapshot_of(&root).is_some() {
                     std::fs::write(&f, &neuf).unwrap();
                     app.bursts.record(&root, "src/panier.rs".into(), crate::app::Act::Modified);
@@ -4333,8 +4415,10 @@ fn capture_vague3() {
                     r.texte = "clear() suffit, et garde la mémoire déjà réservée".into();
                     app.remarques.commencer(r);
                     etape = 2;
+                } else if etape >= 2 {
+                    etape += 1; // (le panneau prend sa taille)
                 }
-            }, |app| app.remarques.saisie.is_some() && app.repo.as_ref().is_some_and(|r| r.arbres.as_ref().is_some_and(|a| a.len() == 3)));
+            }, |app| fini.get() && app.repo.as_ref().is_some_and(|r| r.arbres.as_ref().is_some_and(|a| a.len() == 3)));
             let _ = std::fs::remove_dir_all(b2);
         }
     }

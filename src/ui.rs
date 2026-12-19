@@ -256,7 +256,7 @@ impl App {
             None if t.arbre && !t.deplies.is_empty() => (t.title(), t.view.iter().filter(|&&i| t.entries.get(i).is_some_and(|e| e.niveau == 0)).count()),
             None => (t.title(), t.view.len()),
         };
-        let files: u64 = if t.search.is_none() { t.propres().filter(|e| !e.is_dir).map(|e| e.size).sum() } else { 0 };
+        let files: u64 = if t.search.is_none() { t.view.iter().filter_map(|&i| t.entries.get(i)).filter(|e| !e.is_dir && e.niveau == 0).map(|e| e.size).sum() } else { 0 };
         // titre centré à 26 du haut, cartes à 54 (maquette A)
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 49.0), Sense::hover());
         let rect = Rect::from_min_size(rect.min, vec2(rect.width(), 52.0));
@@ -324,7 +324,13 @@ impl App {
 
     // ---------- Onglets ----------
     fn draw_tabs(&mut self, ui: &mut Ui) {
+        // Onglets désactivés : pas de barre, sauf s'il en reste d'ouverts (rien ne se perd).
+        let caches = usize::from(self.split_other.is_some());
+        if !self.s.onglets && self.tabs.len() <= 1 + caches {
+            return;
+        }
         let p = self.pal;
+        let detacher = self.s.plusieurs_fenetres && self.tabs.len() > 1;
         egui::Panel::top("tabs")
             .show_separator_line(false)
             .frame(Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: 0, bottom: self.ecart() as i8 }))
@@ -342,7 +348,9 @@ impl App {
                         let title = t.title();
                         let text_w = ui.painter().layout_no_wrap(title.clone(), font.clone(), p.text).size().x + if t.has_live() { 14.0 } else { 0.0 };
                         let w = (text_w + 68.0).clamp(100.0, 260.0);
-                        let (rect, r) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+                        let (rect, r) = ui.allocate_exact_size(vec2(w, 36.0), if detacher { Sense::click_and_drag() } else { Sense::click() });
+                        #[cfg(test)]
+                        crate::tests::noter(ui, "onglet", rect);
                         let hovered = r.hovered();
                         // (tous sur du verre : le fond « Windows » est net, un nom posé dessus serait illisible)
                         self.verre_r(ui, rect, 12.0);
@@ -379,7 +387,19 @@ impl App {
                             let copy = ui.input(|i| i.modifiers.ctrl);
                             self.actions.push(Action::DropInto { paths: d.0.clone(), dst: t.path.clone(), copy });
                         }
-                        r.on_hover_text(t.path.display().to_string());
+                        // tiré hors de la fenêtre : il devient une fenêtre
+                        if r.drag_stopped() && ui.input(|i| i.pointer.latest_pos().is_some_and(|p| !i.viewport_rect().contains(p))) {
+                            self.actions.push(Action::DetacherOnglet(i));
+                        }
+                        let r = r.on_hover_text(t.path.display().to_string());
+                        if detacher {
+                            r.context_menu(|ui| {
+                                if ui.button(tr!("Déplacer dans une nouvelle fenêtre")).clicked() {
+                                    self.actions.push(Action::DetacherOnglet(i));
+                                    ui.close();
+                                }
+                            });
+                        }
                     }
                     let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     self.verre_r(ui, r, 12.0);
@@ -387,7 +407,7 @@ impl App {
                         ui.painter().rect_filled(r, CornerRadius::same(12), p.hover_bg);
                     }
                     paint_icon(ui, r.center(), 16.0, Icon::Plus, p.text);
-                    if resp.on_hover_text(tr!("Nouvel onglet (Ctrl+T)")).clicked() {
+                    if resp.on_hover_text(if self.s.onglets { tr!("Nouvel onglet (Ctrl+T)") } else { tr!("Nouvelle fenêtre") }).clicked() {
                         self.actions.push(Action::NewTab(PathBuf::new()));
                     }
                 });
@@ -552,7 +572,7 @@ impl App {
                 .on_hover_text(tr!("Index de tous les noms de fichiers, reconstruit en arrière-plan (environ 40 octets par fichier en mémoire). Donne aussi l’onglet « Récents »."))
                 .changed()
             {
-                self.index = if self.s.global_index { Some(crate::index::Index::start(&self.ctx)) } else { None };
+                self.index = if self.s.global_index { Some(crate::index::Index::start(&crate::app::ctx_commun(&self.ctx))) } else { None };
                 if self.s.global_index {
                     self.start_recents();
                 } else {
@@ -564,6 +584,15 @@ impl App {
                     t.view_dirty = true;
                 }
             }
+            // (au moins un des deux : la case seule cochée ne se décoche pas)
+            ui.horizontal(|ui| {
+                let (o, f) = (self.s.onglets, self.s.plusieurs_fenetres);
+                ui.label(tr!("Ouvrir dans :"));
+                ui.add_enabled(!o || f, egui::Checkbox::new(&mut self.s.onglets, tr!("Onglets")))
+                    .on_hover_text(tr!("Plusieurs dossiers dans la même fenêtre. Sans onglets, chaque dossier ouvert a sa fenêtre."));
+                ui.add_enabled(!f || o, egui::Checkbox::new(&mut self.s.plusieurs_fenetres, tr!("Plusieurs fenêtres")))
+                    .on_hover_text(tr!("Ctrl+N ouvre une nouvelle fenêtre. On peut glisser des fichiers d’une fenêtre à l’autre."));
+            });
             let mut split = self.split_other.is_some();
             if ui.checkbox(&mut split, tr!("Double volet (F3)")).changed() {
                 self.actions.push(Action::ToggleSplit);
@@ -1414,10 +1443,7 @@ impl App {
                 ui.close();
             }
             if e.is_dir {
-                if ui.button(tr!("Ouvrir dans un nouvel onglet")).clicked() {
-                    acts.push(Action::NewTab(e.path.clone()));
-                    ui.close();
-                }
+                self.menu_ouvrir_ailleurs(ui, &e.path, acts);
                 if ui.button(tr!("Chercher les doublons")).clicked() {
                     acts.push(Action::Doublons(e.path.clone()));
                     ui.close();

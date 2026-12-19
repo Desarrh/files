@@ -304,6 +304,18 @@ impl App {
         }
     }
 
+    /// « Ouvrir dans un nouvel onglet » et « … une nouvelle fenêtre », selon les réglages.
+    pub fn menu_ouvrir_ailleurs(&self, ui: &mut Ui, dossier: &Path, acts: &mut Vec<Action>) {
+        if self.s.onglets && ui.button(tr!("Ouvrir dans un nouvel onglet")).clicked() {
+            acts.push(Action::NewTab(dossier.to_path_buf()));
+            ui.close();
+        }
+        if self.s.plusieurs_fenetres && ui.button(tr!("Ouvrir dans une nouvelle fenêtre")).clicked() {
+            acts.push(Action::NewWindow(dossier.to_path_buf()));
+            ui.close();
+        }
+    }
+
     /// Sous-menu « Couleur » (menu clic droit d'un fichier ou d'un dossier).
     pub fn color_menu(&self, ui: &mut Ui, paths: &[PathBuf], acts: &mut Vec<Action>) {
         ui.menu_button(tr!("Couleur"), |ui| {
@@ -684,10 +696,7 @@ impl App {
         let r = r.on_hover_text(if crate::recents::is_recents(path) { tr!("Fichiers modifiés récemment, tous disques").to_string() } else { path.display().to_string() });
         let is_dir = !crate::recents::is_recents(path);
         r.context_menu(|ui| {
-            if ui.button(tr!("Ouvrir dans un nouvel onglet")).clicked() {
-                acts.push(Action::NewTab(path.clone()));
-                ui.close();
-            }
+            self.menu_ouvrir_ailleurs(ui, path, acts);
             if is_dir && ui.button(tr!("Ouvrir un terminal ici")).clicked() {
                 acts.push(Action::Terminal(path.clone()));
                 ui.close();

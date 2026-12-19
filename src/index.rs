@@ -353,6 +353,7 @@ impl Data {
     }
 }
 
+#[derive(Clone)]
 pub struct Index {
     pub data: Arc<RwLock<Data>>,
     pub scanning: Arc<std::sync::atomic::AtomicBool>,

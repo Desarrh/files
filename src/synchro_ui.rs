@@ -83,7 +83,7 @@ impl App {
     pub fn sync_boot(&mut self) {
         if self.s.sync && !socle::testmode::enabled() {
             self.sync.status = tr!("Démarrage…").into();
-            self.sync.hub = Some(Hub::start(synchro::dir(), Net::Internet, self.ctx.clone()));
+            self.sync.hub = Some(Hub::start(synchro::dir(), Net::Internet, crate::app::ctx_commun(&self.ctx)));
             // Chemin de l'exe réinscrit au besoin (déplacé, nouvelle version), hors du fil de l'UI.
             std::thread::spawn(|| synchro::set_autostart(true));
         }
@@ -91,6 +91,10 @@ impl App {
 
     /// Active ou coupe la synchro automatique.
     pub fn set_sync(&mut self, on: bool) {
+        if !self.principale {
+            self.sync_demandee = Some(on); // (un seul suivi : la première fenêtre s'en charge)
+            return;
+        }
         if on && crate::winx::virtualized() {
             self.toast(tr!("Files a été lancé depuis une autre app (conteneur) : relance-le depuis le menu Démarrer pour activer la synchro"), true);
             self.s.sync = false;
@@ -99,7 +103,7 @@ impl App {
         self.s.sync = on;
         if on {
             self.sync.status = tr!("Installation de Syncthing (14 Mo, une seule fois)…").into();
-            self.sync.hub = Some(Hub::start(synchro::dir(), Net::Internet, self.ctx.clone()));
+            self.sync.hub = Some(Hub::start(synchro::dir(), Net::Internet, crate::app::ctx_commun(&self.ctx)));
             if let Err(e) = synchro::set_autostart(true) {
                 self.toast(tr!("Synchro active, mais pas au démarrage de Windows : {e}", e = e), true);
             }
@@ -111,6 +115,19 @@ impl App {
             self.sync = SyncState::default();
             self.toast(tr!("Synchro coupée. Les fichiers restent en place ; la réactiver reprend là où elle en était."), false);
         }
+    }
+
+    /// Fenêtre de plus : reprend l'état de la synchro suivi par la première.
+    pub fn suivre_synchro(&mut self, premiere: &App) {
+        let s = &premiere.sync;
+        match (&s.hub, &self.sync.hub) {
+            (Some(h), None) => self.sync.hub = Some(h.passif()),
+            (None, Some(_)) => self.sync = SyncState::default(),
+            _ => {}
+        }
+        self.sync.status = s.status.clone();
+        self.sync.snap = s.snap.clone();
+        self.sync.conflicts = s.conflicts.clone();
     }
 
     /// Vide les messages du fil de suivi (à chaque image, coût nul sans message).

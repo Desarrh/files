@@ -1232,6 +1232,13 @@ impl Hub {
         Hub { tx, rx, stop, dir }
     }
 
+    /// Pour une fenêtre de plus : mêmes actions, sans second suivi (la première s'en charge et
+    /// donne son état, voir `App::suivre_synchro`).
+    pub fn passif(&self) -> Hub {
+        let (tx, rx) = unbounded();
+        Hub { tx, rx, stop: Default::default(), dir: self.dir.clone() }
+    }
+
     pub fn api(&self) -> Option<Api> {
         api_in(&home_in(&self.dir))
     }

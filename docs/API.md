@@ -41,7 +41,7 @@ now. Relative paths are resolved from the folder the command runs in. Unknown co
 {"ok":false,"schema":1,"error":{"code":"not_found","message":"not found: C:\\nope"}}
 ```
 
-- The output is plain ASCII: accented letters come as `\\u00e9`, so it survives any console code page.
+- The output is plain ASCII: accented letters come as `\u00e9`, so it survives any console code page.
 - Dates are Unix seconds. `size` is `null` for a folder.
 - `kind` is `folder`, or `recent` for the Recent tab (its `path` is `null`).
 - `mode` is `desktop` or `dev`; `view` is `list`, `grid` or `map`.

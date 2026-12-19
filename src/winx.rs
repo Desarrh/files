@@ -612,6 +612,14 @@ pub fn open_claude_code(dir: &Path, demande: Option<&str>) -> bool {
     false
 }
 
+/// La souris est-elle au-dessus d'une autre fenêtre que celle-ci ?
+pub fn souris_ailleurs(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint};
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { hwnd != 0 && GetCursorPos(&mut p) != 0 && GetAncestor(WindowFromPoint(p), GA_ROOT) as isize != hwnd }
+}
+
 /// Lien de l'app Claude. La demande (`q`) est écrite dans le champ, jamais envoyée ; trop longue
 /// pour un lien, elle est laissée de côté (l'appelant l'a mise dans le presse-papiers).
 pub fn claude_url(dir: &Path, demande: Option<&str>) -> String {
