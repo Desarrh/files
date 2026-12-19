@@ -669,7 +669,7 @@ impl Settings {
 
 /// Textes avec `\` ou `"` : hors de portée de `i18n::missing`, leur anglais est écrit à la main.
 const NOM_INTERDIT: &str = "Un nom ne peut pas contenir \\ / : * ? \" < > |";
-const LECTEUR_ABSENT: &str = "Viewer introuvable (C:\\Dev\\lecteur-universel)";
+const LECTEUR_ABSENT: &str = "Viewer introuvable : installe-le avec Copper";
 
 /// Petit alias pour garder le nom `git` libre pour le module.
 type Git2 = git::Git;

@@ -1,6 +1,6 @@
 [package]
 name = "explorateur"
-version = "0.18.2"
+version = "0.18.3"
 edition = "2024"
 rust-version = "1.95"
 description = "Fast, lightweight file explorer for Windows with live updates"
@@ -34,7 +34,7 @@ windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_Shell_Comm
 # Objets COM écrits en Rust (`#[implement]`) : fenêtre inscrite auprès du Shell (src/shellwin.rs)
 windows-core = "0.62.2"
 # Socle commun des applis (thème, icônes, composants, images, réglages, instance, mise à jour)
-socle = { git = "https://github.com/Desarrh/socle", tag = "v0.7.4", default-features = false, features = ["ui", "images", "img-svg", "img-wic", "settings", "crash", "instance", "update", "testmode", "habillage"] }
+socle = { git = "https://github.com/Desarrh/socle", tag = "v0.7.5", default-features = false, features = ["ui", "images", "img-svg", "img-wic", "settings", "crash", "instance", "update", "testmode", "habillage"] }
 regex = "1.13.2"
 zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
 rayon = "1.12.0"

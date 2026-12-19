@@ -506,7 +506,7 @@ impl App {
             ui.add_enabled_ui(self.viewer.is_some(), |ui| {
                 ui.checkbox(&mut self.s.use_viewer, tr!("Viewer"))
                     .on_hover_text(tr!("Images, PDF, Word, audio, vidéo et code s’ouvrent dans Viewer (double-clic, Entrée). Les pages web s’ouvrent toujours dans le navigateur."))
-                    .on_disabled_hover_text(tr!("Viewer introuvable : compile {chemin}", chemin = r"C:\Dev\lecteur-universel"));
+                    .on_disabled_hover_text(tr!("Viewer introuvable : installe-le avec Copper"));
                 ui.checkbox(&mut self.s.quick_viewer, tr!("Espace : lecteur"))
                     .on_hover_text(tr!("Sinon, Espace ouvre l’aperçu plein écran intégré. Si le lecteur ne répond pas, l’aperçu intégré prend le relais."));
             });

@@ -1,27 +1,10 @@
-//! Lien avec le lecteur universel (`C:\Dev\lecteur-universel`) : ouvrir un fichier dedans,
+//! Lien avec Viewer (dossier `lecteur-universel`) : ouvrir un fichier dedans,
 //! et « Convertir en… » sans fenêtre (`lecteur-universel --convert <format> <fichiers…>`).
 use std::path::{Path, PathBuf};
 
-/// Cherche l'exe du lecteur : à côté de l'explorateur, puis dans son projet.
+/// Cherche l'exe de Viewer : à côté de Files, dans le dossier de projets, puis dans l'installation de Copper.
 pub fn find() -> Option<PathBuf> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            cands.push(dir.join("Viewer.exe"));
-            cands.push(dir.join("lecteur-universel.exe"));
-            cands.push(dir.join("Lecteur.exe"));
-        }
-    }
-    {
-        let root = r"C:\Dev\lecteur-universel";
-        let r = Path::new(root);
-        cands.push(r.join("dist").join("Viewer.exe"));
-        cands.push(r.join("dist").join("Lecteur.exe"));
-        cands.push(r.join("dist").join("lecteur-universel.exe"));
-        cands.push(r.join("target").join("release").join("Viewer.exe"));
-        cands.push(r.join("target").join("release").join("lecteur-universel.exe"));
-    }
-    cands.into_iter().find(|p| p.is_file())
+    socle::voisines::trouver(&["lecteur-universel"], &["Viewer.exe", "Lecteur.exe", "lecteur-universel.exe"])
 }
 
 /// Ce que Viewer sait lire (même liste que son `kind.rs`, plus quelques codes sources qu'il
