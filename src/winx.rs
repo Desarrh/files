@@ -596,8 +596,8 @@ unsafe extern "system" fn menu_subclass_proc(
 /// Ouvre une nouvelle session Claude Code dans l'app Claude de bureau, sur ce dossier
 /// (lien `claude://code/new?folder=…` que l'app enregistre sous Windows).
 /// Si l'app n'est pas installée, on se rabat sur `claude` dans un terminal.
-pub fn open_claude_code(dir: &Path) -> bool {
-    let url = format!("claude://code/new?folder={}", percent_encode(&dir.to_string_lossy()));
+pub fn open_claude_code(dir: &Path, demande: Option<&str>) -> bool {
+    let url = claude_url(dir, demande);
     if open::that_detached(&url).is_ok() {
         return true;
     }
@@ -610,6 +610,16 @@ pub fn open_claude_code(dir: &Path) -> bool {
         let _ = std::process::Command::new("powershell.exe").args(["-NoExit", "-Command", "claude"]).current_dir(dir).spawn();
     }
     false
+}
+
+/// Lien de l'app Claude. La demande (`q`) est écrite dans le champ, jamais envoyée ; trop longue
+/// pour un lien, elle est laissée de côté (l'appelant l'a mise dans le presse-papiers).
+pub fn claude_url(dir: &Path, demande: Option<&str>) -> String {
+    let base = format!("claude://code/new?folder={}", percent_encode(&dir.to_string_lossy()));
+    match demande.map(percent_encode) {
+        Some(q) if base.len() + q.len() + 3 <= 2000 => format!("{base}&q={q}"),
+        _ => base,
+    }
 }
 
 fn percent_encode(s: &str) -> String {

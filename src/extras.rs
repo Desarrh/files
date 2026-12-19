@@ -14,7 +14,7 @@ impl App {
         if self.goto.is_none() {
             return;
         }
-        let p = self.pal;
+        let (p, accent) = (self.pal, self.accent_texte());
         let ctx = ui.ctx().clone();
         // Candidats (dossiers visités, épinglés, accès rapide, disques, sous-dossiers) : notés et
         // vérifiés sur le disque seulement quand la saisie change, pas à chaque image.
@@ -188,6 +188,7 @@ impl App {
                         if results.is_empty() {
                             ui.label(RichText::new(tr!("Aucun résultat")).color(p.muted)).on_hover_text(tr!("Entrée ouvre un chemin tapé en entier"));
                         }
+                        let cherche = crate::filtre::Filtre::lire(&g.query).surligne().to_string();
                         let mut shown_header = false;
                         for (k, (pb, is_dir, name, from_index)) in results.iter().enumerate() {
                             if *from_index && !shown_header {
@@ -203,7 +204,8 @@ impl App {
                             let icon = if *is_dir { Icon::Folder } else { Icon::for_extension(pb.extension().and_then(|e| e.to_str()).unwrap_or("")) };
                             let ir = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(17.0, 17.0));
                             icons::paint(ui.painter(), ir, icon, if *is_dir { p.accent } else { p.muted });
-                            ui.painter().text(pos2(rect.left() + 38.0, rect.top() + 12.0), Align2::LEFT_CENTER, name, FontId::proportional(14.5), p.text);
+                            let ligne = Rect::from_center_size(pos2(rect.center().x, rect.top() + 12.0), vec2(w, 20.0));
+                            crate::ui::paint_nom(ui, ligne, rect.left() + 38.0, name, &cherche, FontId::proportional(14.5), p.text, accent, w - 50.0);
                             let parent = pb.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
                             ui.painter().text(pos2(rect.left() + 38.0, rect.top() + 29.0), Align2::LEFT_CENTER, &parent, FontId::proportional(11.5), p.muted);
                             if resp.clicked() {

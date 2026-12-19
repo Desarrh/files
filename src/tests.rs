@@ -4058,3 +4058,285 @@ fn limite_github_sans_adresse_ip() {
         assert!(!e.contains("203.0.113.7") && !e.contains("rate limit"), "{e}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Dossiers dépliés, remarques sur un diff, arbres de travail (vague 3)
+// ---------------------------------------------------------------------------------------------
+
+/// Image suivante, zones notées remises à zéro.
+fn image_neuve(ctx: &egui::Context, app: &mut crate::app::App, events: Vec<egui::Event>) {
+    ctx.data_mut(|d| d.remove::<Vec<(&'static str, egui::Rect)>>(egui::Id::new("test.places")));
+    image_avec(ctx, app, events);
+}
+
+fn clic_en(ctx: &egui::Context, app: &mut crate::app::App, pos: egui::Pos2, modifiers: egui::Modifiers) {
+    let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    image_neuve(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+    image_neuve(ctx, app, vec![b(true)]);
+    image_neuve(ctx, app, vec![b(false)]);
+    image_neuve(ctx, app, vec![]);
+}
+
+#[test]
+fn dossiers_deplies() {
+    use egui::Key;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let d = tmpdir("deplier");
+    for f in [r"a\a1\fond.txt", r"a\z.txt", r"b\b.txt", "c.txt"] {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), b"x").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], global_index: false, folder_sizes: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    let vus = |app: &crate::app::App| {
+        let t = app.tab();
+        t.view.iter().map(|&i| format!("{}{}", ">".repeat(t.entries[i].niveau as usize), t.entries[i].name)).collect::<Vec<_>>()
+    };
+    let attendre = |app: &mut crate::app::App, v: &[&str]| {
+        for _ in 0..300 {
+            image_neuve(&ctx, app, vec![]);
+            if vus(app) == v {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{:?} au lieu de {v:?}", vus(app));
+    };
+    attendre(&mut app, &["a", "b", "c.txt"]);
+    // clic sur la flèche : déplie sans sélectionner
+    let f = places(&ctx, "fleche");
+    assert_eq!(f.len(), 2, "une flèche par dossier");
+    clic_en(&ctx, &mut app, f[0].center(), Default::default());
+    attendre(&mut app, &["a", ">a1", ">z.txt", "b", "c.txt"]);
+    assert!(app.tab().selected.is_empty());
+    assert_eq!(app.tab().propres().count(), 3, "l'en-tête ne compte que le dossier");
+    // clavier : → déplie, → entre, ← remonte, ← replie
+    app.apply(crate::app::Action::Select { path: d.join(r"a\a1"), ctrl: false, shift: false });
+    let touche_ = |app: &mut crate::app::App, k| image_neuve(&ctx, app, vec![touche(k, true), touche(k, false)]);
+    touche_(&mut app, Key::ArrowRight);
+    attendre(&mut app, &["a", ">a1", ">>fond.txt", ">z.txt", "b", "c.txt"]);
+    touche_(&mut app, Key::ArrowRight);
+    assert_eq!(app.tab().cursor, Some(d.join(r"a\a1\fond.txt")));
+    touche_(&mut app, Key::ArrowLeft);
+    assert_eq!(app.tab().cursor, Some(d.join(r"a\a1")));
+    // en direct, y compris en profondeur ; ce qui n'est pas déplié ne change rien
+    std::fs::write(d.join(r"a\a1\neuf.txt"), b"x").unwrap();
+    std::fs::write(d.join(r"b\cache.txt"), b"x").unwrap();
+    attendre(&mut app, &["a", ">a1", ">>fond.txt", ">>neuf.txt", ">z.txt", "b", "c.txt"]);
+    // notre surveillance n'empêche pas de renommer un dossier déplié
+    std::fs::rename(d.join("a"), d.join("aa")).unwrap();
+    attendre(&mut app, &["aa", "b", "c.txt"]);
+    assert!(app.tab().deplies.is_empty());
+    // filtre : liste plate, puis l'arborescence revient ; grille : pas d'arborescence
+    app.apply(crate::app::Action::Deplier(d.join("b"), true));
+    attendre(&mut app, &["aa", "b", ">b.txt", ">cache.txt", "c.txt"]);
+    app.tab_mut().filter = "type:dossier".into();
+    app.tab_mut().view_dirty = true;
+    attendre(&mut app, &["aa", "b"]);
+    app.tab_mut().filter.clear();
+    app.tab_mut().view_dirty = true;
+    attendre(&mut app, &["aa", "b", ">b.txt", ">cache.txt", "c.txt"]);
+    app.s.grid = true;
+    attendre(&mut app, &["aa", "b", "c.txt"]);
+    app.s.grid = false;
+    // actualiser garde les dossiers dépliés ; replier rend la sélection au dossier
+    app.apply(crate::app::Action::Refresh);
+    attendre(&mut app, &["aa", "b", ">b.txt", ">cache.txt", "c.txt"]);
+    app.apply(crate::app::Action::Select { path: d.join(r"b\b.txt"), ctrl: false, shift: false });
+    app.apply(crate::app::Action::Deplier(d.join("b"), false));
+    assert_eq!(app.tab().selection(), [d.join("b")]);
+    drop(app);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Dépôt inventé avec deux arbres de travail et des changements en cours.
+fn depot_arbres(nom: &str) -> (PathBuf, PathBuf) {
+    let base = tmpdir(nom);
+    let d = base.join("boutique");
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    git_t(&d, &["init", "-q", "-b", "main"]);
+    std::fs::write(d.join("src").join("panier.rs"), "pub struct Panier {\n    articles: Vec<Article>,\n}\n\nimpl Panier {\n    pub fn total(&self) -> f64 {\n        let mut t = 0.0;\n        for a in &self.articles {\n            t = t + a.prix;\n        }\n        t\n    }\n}\n").unwrap();
+    std::fs::write(d.join("README.md"), "# Boutique\n").unwrap();
+    git_t(&d, &["add", "-A"]);
+    git_t(&d, &["commit", "-q", "-m", "init"]);
+    git_t(&d, &["worktree", "add", "-q", "-b", "paiement", "../boutique-paiement"]);
+    git_t(&d, &["worktree", "add", "-q", "-b", "recherche-rapide", "../boutique-recherche"]);
+    for n in 0..3 {
+        std::fs::write(base.join("boutique-paiement").join(format!("carte{n}.rs")), "x\n").unwrap();
+    }
+    (base, d)
+}
+
+#[test]
+fn arbres_de_travail() {
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let (base, d) = depot_arbres("arbres");
+    let l = crate::git::arbres(&d);
+    let v: Vec<(&str, Option<usize>)> = l.iter().map(|a| (a.branche.as_str(), a.changements)).collect();
+    assert_eq!(v, [("main", Some(0)), ("paiement", Some(3)), ("recherche-rapide", Some(0))]);
+    assert_eq!(l[1].path.file_name().unwrap(), "boutique-paiement");
+    // dans l'appli : compte à jour quand un fichier change dans un autre arbre, sans sondage
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], dev: true, global_index: false, folder_sizes: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    let compte = |app: &crate::app::App| app.repo.as_ref().and_then(|r| r.arbres.as_ref()?.get(2)?.changements);
+    let attendre = |app: &mut crate::app::App, n: usize| {
+        let t = std::time::Instant::now();
+        while compte(app) != Some(n) {
+            assert!(t.elapsed().as_secs() < 20, "{:?}", app.repo.as_ref().map(|r| r.arbres.clone()));
+            image_neuve(&ctx, app, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    };
+    attendre(&mut app, 0);
+    for _ in 0..5 {
+        image_neuve(&ctx, &mut app, vec![]);
+    }
+    std::fs::write(base.join("boutique-recherche").join("index.rs"), "x\n").unwrap();
+    attendre(&mut app, 1);
+    drop(app);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Clic, glisser et Maj+clic sur un diff, puis la demande.
+#[test]
+fn remarques_a_la_souris() {
+    use crate::app::Action;
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let (base, d) = depot_arbres("remarques");
+    let f = d.join("src").join("panier.rs");
+    let t = std::fs::read_to_string(&f).unwrap().replace("t = t + a.prix;", "t += a.prix;");
+    std::fs::write(&f, t).unwrap();
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], dev: true, global_index: false, folder_sizes: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    let debut = std::time::Instant::now();
+    while places(&ctx, "diff").len() < 8 {
+        assert!(debut.elapsed().as_secs() < 20, "diff jamais affiché");
+        image_neuve(&ctx, &mut app, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // @@, 6, 7, 8, -9, +9, 10, 11, 12
+    let l = places(&ctx, "diff");
+    let en = |i: usize| egui::pos2(l[i].left() + 120.0, l[i].center().y);
+    clic_en(&ctx, &mut app, en(5), Default::default());
+    assert_eq!(app.remarques.saisie.as_ref().unwrap().lieu(), "src/panier.rs:9");
+    clic_en(&ctx, &mut app, en(6), egui::Modifiers::SHIFT);
+    assert_eq!(app.remarques.saisie.as_ref().unwrap().lieu(), "src/panier.rs:9-10");
+    // le texte déjà tapé survit à un changement de lignes
+    app.remarques.saisie.as_mut().unwrap().texte = "Utilise sum()".into();
+    let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let en = |app: &crate::app::App, i: usize| { let _ = app; let l = places(&ctx, "diff"); egui::pos2(l[i].left() + 120.0, l[i].center().y) };
+    let (de, a) = (en(&app, 1), en(&app, 3));
+    image_neuve(&ctx, &mut app, vec![egui::Event::PointerMoved(de)]);
+    image_neuve(&ctx, &mut app, vec![b(de, true)]);
+    for k in 1..=4 {
+        let p = de + (a - de) * (k as f32 / 4.0);
+        image_neuve(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
+    }
+    image_neuve(&ctx, &mut app, vec![b(a, false)]);
+    let s = app.remarques.saisie.clone().unwrap();
+    assert_eq!((s.lieu().as_str(), s.texte.as_str()), ("src/panier.rs:6-8", "Utilise sum()"));
+    app.remarques.valider();
+    let demande = crate::commentaires::demande(&app.repo.as_ref().unwrap().root, &app.remarques.liste);
+    assert!(demande.contains("« boutique »") && demande.contains("1. src/panier.rs:6-8\n```diff"), "{demande}");
+    app.apply(Action::CopierDemande(demande.clone()));
+    // la demande tient dans le lien ; une trop longue n'y va pas
+    assert!(crate::winx::claude_url(&d, Some(&demande)).contains("&q=Voici%20mes"));
+    assert!(!crate::winx::claude_url(&d, Some(&"x".repeat(3000))).contains("&q="));
+    drop(app);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Captures de la vague 3. `CAPTURE_DIR=… FOND=<image> cargo test capture_vague3 -- --ignored`
+#[test]
+#[ignore]
+fn capture_vague3() {
+    use crate::app::{Action, Settings};
+    use socle::theme::bureau::{Ajustement, Bureau, EcranBureau, RectI, imposer};
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    if let Ok(image) = std::env::var("FOND") {
+        imposer(Some(Bureau { ecrans: vec![EcranBureau { rect: RectI::new(0, 0, 2560, 1440), image: Some(image.into()) }], mode: Ajustement::Remplir, couleur: 0 }));
+    }
+    let voulu = std::env::var("CAPTURE_VUE").unwrap_or_default();
+    let base = tmpdir("vague3");
+    let d = base.join("Mes projets");
+    for (f, n, age) in [
+        (r"Boutique\src\panier.rs", 4_200, 12u64),
+        (r"Boutique\src\paiement.rs", 9_800, 60),
+        (r"Boutique\src\vues\accueil.rs", 3_100, 90),
+        (r"Boutique\Maquette accueil.png", 820_000, 300),
+        (r"Boutique\README.md", 1_900, 2000),
+        (r"Jeu\niveaux.json", 64_000, 4000),
+        (r"Photos\plage.jpg", 2_400_000, 9000),
+        ("Budget 2026.xlsx", 48_000, 700),
+        ("Rapport annuel.pdf", 12_600_000, 1500),
+        ("Rapport de stage.docx", 310_000, 2500),
+        ("Présentation.pptx", 15_200_000, 5000),
+        ("notes.txt", 640, 30),
+    ] {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), vec![b'x'; n]).unwrap();
+        set_age(&d.join(f), age);
+    }
+    for sombre in [true, false] {
+        let nom = |v: &str| outdir.join(format!("files-{v}-{}.png", if sombre { "sombre" } else { "clair" }));
+        let base_s = || Settings {
+            dark: Some(sombre),
+            global_index: false,
+            quick_custom: Some(["Documents", "Images", "Téléchargements"].iter().map(|n| crate::places::QuickItem { name: n.to_string(), path: d.join(n) }).collect()),
+            ..Default::default()
+        };
+        if voulu.is_empty() || voulu == "dossiers-deplies" {
+            capture_png(&nom("dossiers-deplies"), Settings { tabs: vec![d.clone()], ..base_s() }, 1280, 800, |app, n| match n {
+                5 => app.apply(Action::Deplier(d.join("Boutique"), true)),
+                8 => app.apply(Action::Deplier(d.join(r"Boutique\src"), true)),
+                14 => app.apply(Action::Select { path: d.join(r"Boutique\src\panier.rs"), ctrl: false, shift: false }),
+                _ => {}
+            }, |app| app.tab().view.len() > 10 && app.sizes.map.len() > 3 && app.tab().cursor.is_some());
+        }
+        for (v, filtre) in [("recherche-filtres", "rapport size:>100kb dm:30d"), ("recherche-jokers", "*.p*")] {
+            if voulu.is_empty() || voulu == v {
+                capture_png(&nom(v), Settings { tabs: vec![d.clone()], ..base_s() }, 1280, 800, |app, n| if n == 3 {
+                    app.tab_mut().filter = filtre.into();
+                    app.tab_mut().view_dirty = true;
+                }, |app| !app.tab().loading);
+            }
+        }
+        if voulu.is_empty() || voulu == "fichier-utilise" {
+            capture_png(&nom("fichier-utilise"), Settings { tabs: vec![d.clone()], ..base_s() }, 1280, 800, |app, n| if n == 3 {
+                app.blocage = Some(Box::new(crate::bloque::Blocage { fichiers: vec![d.join("Budget 2026.xlsx")], programmes: vec!["Microsoft Excel".into()], reprise: crate::ops::Op::Trash(vec![]) }));
+            }, |app| !app.tab().loading);
+        }
+        if voulu.is_empty() || voulu == "dev-remarques" {
+            let (b2, depot) = depot_arbres("vague3-dev");
+            let f = depot.join("src").join("panier.rs");
+            let ancien = std::fs::read_to_string(&f).unwrap();
+            let neuf = ancien.replace("        let mut t = 0.0;\n        for a in &self.articles {\n            t = t + a.prix;\n        }\n        t\n", "        self.articles.iter().map(|a| a.prix * a.quantite as f64).sum()\n    }\n\n    pub fn vider(&mut self) {\n        self.articles = Vec::new();\n");
+            let mut etape = 0;
+            capture_png(&nom("dev-remarques"), Settings { tabs: vec![depot.clone()], dev: true, ..base_s() }, 1440, 900, |app, _| {
+                let Some(root) = app.repo.as_ref().map(|r| r.root.clone()) else { return };
+                if etape == 0 && app.bursts.snapshot_of(&root).is_some() {
+                    std::fs::write(&f, &neuf).unwrap();
+                    app.bursts.record(&root, "src/panier.rs".into(), crate::app::Act::Modified);
+                    let id = app.bursts.list[0].id;
+                    app.apply(Action::BurstView(id));
+                    etape = 1;
+                } else if etape == 1 && app.burst_diff.as_ref().is_some_and(|b| b.1.len() > 8) {
+                    let l = app.burst_diff.as_ref().unwrap().1.clone();
+                    let ou = |t: &str| l.iter().position(|x| x.kind == crate::git::LineKind::Add && x.text.contains(t)).unwrap();
+                    let mut r = crate::commentaires::viser(&root, &l, None, ou("sum()"), ou("sum()")).unwrap();
+                    r.texte = "Arrondis au centime : on affiche ce total au client.".into();
+                    app.remarques.liste.push(r);
+                    let mut r = crate::commentaires::viser(&root, &l, None, ou("vider"), ou("Vec::new")).unwrap();
+                    r.texte = "clear() suffit, et garde la mémoire déjà réservée".into();
+                    app.remarques.commencer(r);
+                    etape = 2;
+                }
+            }, |app| app.remarques.saisie.is_some() && app.repo.as_ref().is_some_and(|r| r.arbres.as_ref().is_some_and(|a| a.len() == 3)));
+            let _ = std::fs::remove_dir_all(b2);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}

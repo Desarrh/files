@@ -186,6 +186,10 @@ pub struct Tab {
     pub filter: String,
     pub recursive: bool,
     pub search: Option<Search>,
+    /// Dossiers dépliés dans la liste ; leur contenu est dans `entries`, avec `niveau` > 0.
+    pub deplies: HashSet<PathBuf>,
+    /// La vue montre l'arborescence (liste, sans filtre ni recherche).
+    pub arbre: bool,
     pub marks: HashMap<PathBuf, Mark>,
     pub renaming: Option<Rename>,
     pub address: Option<String>,
@@ -225,6 +229,8 @@ impl Tab {
             filter: String::new(),
             recursive: false,
             search: None,
+            deplies: HashSet::new(),
+            arbre: false,
             marks: HashMap::new(),
             renaming: None,
             address: None,
@@ -235,6 +241,38 @@ impl Tab {
             scroll_offset: 0.0,
             view_h: 400.0,
         }
+    }
+
+    /// Profondeur d'un chemin sous le dossier de l'onglet.
+    fn niveau(&self, p: &Path) -> u8 {
+        (p.components().count().saturating_sub(self.path.components().count() + 1)).min(255) as u8
+    }
+
+    /// Ce dossier est-il montré par l'onglet (le sien, ou un dossier déplié) ?
+    fn montre(&self, dossier: &Path) -> bool {
+        self.path == dossier || self.deplies.contains(dossier)
+    }
+
+    /// Replie `p` et tout ce qu'il contient ; une sélection cachée revient sur lui.
+    fn replier(&mut self, p: &Path) {
+        if !self.deplies.remove(p) {
+            return;
+        }
+        let dedans = |x: &Path| x != p && x.starts_with(p);
+        self.deplies.retain(|d| !dedans(d));
+        self.entries.retain(|e| e.niveau == 0 || !dedans(&e.path));
+        self.selected.retain(|s| !dedans(s));
+        if self.cursor.as_deref().is_some_and(dedans) {
+            self.cursor = Some(p.to_path_buf());
+            self.anchor = self.cursor.clone();
+            self.selected.insert(p.to_path_buf());
+        }
+        self.view_dirty = true;
+    }
+
+    /// Éléments du dossier lui-même, sans le contenu des dossiers dépliés.
+    pub fn propres(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| e.niveau == 0)
     }
 
     pub fn source(&self) -> &[Entry] {
@@ -293,6 +331,8 @@ pub struct Repo {
     pub last: Option<(String, bool)>,
     pub by_path: HashMap<PathBuf, git::Kind>,
     pub loaded: bool,
+    /// Arbres de travail du dépôt (vue Dev) ; `None` : pas encore demandés.
+    pub arbres: Option<Vec<git::Arbre>>,
     /// Règles .gitignore du dépôt (racine + .git/info/exclude) : filtrent le flux d'activité.
     pub ignore: Option<Arc<ignore::gitignore::Gitignore>>,
 }
@@ -318,7 +358,12 @@ impl Repo {
             last: None,
             by_path: HashMap::new(),
             loaded: false,
+            arbres: None,
         }
+    }
+    /// Dossiers des autres arbres de travail, hors de celui-ci (surveillés à part).
+    pub fn autres_arbres(&self) -> impl Iterator<Item = &PathBuf> {
+        self.arbres.iter().flatten().map(|a| &a.path).filter(|p| !p.starts_with(&self.root)).take(8)
     }
     pub fn included(&self) -> Vec<String> {
         self.changes.iter().filter(|c| !self.excluded.contains(&c.rel)).map(|c| c.rel.clone()).collect()
@@ -335,12 +380,29 @@ pub enum Confirm {
 
 pub struct DragPaths(pub Vec<PathBuf>);
 
+/// Chemins dont les changements comptent (voir `App::utiles`).
+#[derive(PartialEq)]
+struct Utiles {
+    /// Dossiers affichés : leur contenu direct.
+    dossiers: HashSet<PathBuf>,
+    /// Dépôts : tout ce qu'ils contiennent.
+    racines: Vec<PathBuf>,
+}
+
+impl Utiles {
+    fn voit(&self, p: &Path) -> bool {
+        p.parent().is_some_and(|d| self.dossiers.contains(d)) || self.racines.iter().any(|r| p.starts_with(r))
+    }
+}
+
 /// Actions collectées pendant le dessin puis appliquées.
 pub enum Action {
     Navigate(PathBuf),
     NewTab(PathBuf),
     CloseTab(usize),
     ActivateTab(usize),
+    /// Déplier (true) ou replier un dossier dans la liste.
+    Deplier(PathBuf, bool),
     Open(PathBuf),
     /// Ouvre la fenêtre du coffre (un fichier `.coffre` précis, sinon celui par défaut).
     Coffre(Option<PathBuf>),
@@ -404,6 +466,9 @@ pub enum Action {
     FullView(PathBuf),
     OpenBatchRename,
     ClaudeHere(PathBuf),
+    /// Claude Code sur ce dépôt, avec cette demande déjà écrite.
+    ClaudeDemande(PathBuf, String),
+    CopierDemande(String),
     NativeMenu(Vec<PathBuf>),
     OpenInViewer(Vec<PathBuf>),
     Convert(String, Vec<PathBuf>),
@@ -443,6 +508,8 @@ pub struct BatchRename {
 enum LoadMsg {
     Dir { tab: u64, generation: u64, res: Result<Vec<Entry>, String>, ms: f32 },
     Search { tab: u64, generation: u64, batch: Vec<Entry>, done: bool },
+    /// Contenu d'un dossier déplié.
+    Enfants { tab: u64, parent: PathBuf, res: Result<Vec<Entry>, String> },
 }
 
 pub struct App {
@@ -457,6 +524,11 @@ pub struct App {
     watcher: Option<RecommendedWatcher>,
     watch_rx: Receiver<notify::Result<notify::Event>>,
     watched: HashMap<PathBuf, RecursiveMode>,
+    /// Événements utiles quand une surveillance récursive sert à un dossier déplié (`None` : tous).
+    utiles: Arc<std::sync::RwLock<Option<Utiles>>>,
+    /// Un arbre de travail a changé : à relire.
+    arbres_sales: Option<Instant>,
+    pub remarques: crate::commentaires::Remarques,
     load_tx: Sender<LoadMsg>,
     load_rx: Receiver<LoadMsg>,
     pub activity: VecDeque<Activity>,
@@ -718,7 +790,16 @@ impl App {
 
         let (wtx, watch_rx) = unbounded();
         let c2 = ctx.clone();
-        let watcher = notify::recommended_watcher(move |res| {
+        let utiles: Arc<std::sync::RwLock<Option<Utiles>>> = Default::default();
+        let u2 = utiles.clone();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            // (un disque entier peut être surveillé pour un dossier déplié à sa racine : ce qui ne
+            // se voit pas ne réveille pas l'interface)
+            if let (Ok(ev), Ok(g)) = (&res, u2.read()) {
+                if g.as_ref().is_some_and(|u| !ev.paths.iter().any(|p| u.voit(p))) {
+                    return;
+                }
+            }
             let _ = wtx.send(res);
             c2.request_repaint();
         })
@@ -814,6 +895,9 @@ impl App {
             watcher,
             watch_rx,
             watched: HashMap::new(),
+            utiles,
+            arbres_sales: None,
+            remarques: Default::default(),
             load_tx,
             load_rx,
             activity: VecDeque::new(),
@@ -1147,6 +1231,7 @@ impl App {
             s.cancel.store(true, Ordering::Relaxed);
         }
         tab.marks.clear();
+        tab.deplies.clear();
         tab.renaming = None;
         tab.address = None;
         tab.scroll_offset = 0.0;
@@ -1160,7 +1245,13 @@ impl App {
         let (sort, asc) = self.sort_for(&self.tabs[ti].path);
         let dir_sizes = &self.sizes.map;
         let dates = &self.dates;
+        let liste = !self.s.grid && !self.s.space_map;
         let tab = &mut self.tabs[ti];
+        let arbre = liste && tab.filter.trim().is_empty() && tab.search.is_none() && !crate::recents::is_recents(&tab.path);
+        if arbre != tab.arbre {
+            tab.arbre = arbre;
+            tab.view_dirty |= !tab.deplies.is_empty();
+        }
         if !tab.view_dirty {
             return;
         }
@@ -1172,7 +1263,7 @@ impl App {
         let mut scored: Vec<(usize, i32)> = src
             .iter()
             .enumerate()
-            .filter(|(_, e)| show_hidden || !e.hidden)
+            .filter(|(_, e)| (show_hidden || !e.hidden) && (arbre || e.niveau == 0))
             .filter_map(|(i, e)| {
                 if searching {
                     return Some((i, 0));
@@ -1209,7 +1300,28 @@ impl App {
                 if asc { o } else { o.reverse() }
             })
         });
-        tab.view = scored.into_iter().map(|(i, _)| i).collect();
+        if !arbre || tab.deplies.is_empty() {
+            tab.view = scored.into_iter().map(|(i, _)| i).collect();
+            return;
+        }
+        // Arborescence : chaque dossier déplié suivi de son contenu, trié de la même façon.
+        let mut pile = Vec::new();
+        let mut contenu: HashMap<&Path, Vec<usize>> = HashMap::new();
+        for (i, _) in scored {
+            match src[i].path.parent() {
+                Some(d) if src[i].niveau > 0 => contenu.entry(d).or_default().push(i),
+                _ => pile.push(i),
+            }
+        }
+        pile.reverse();
+        let mut vue = Vec::with_capacity(src.len());
+        while let Some(i) = pile.pop() {
+            vue.push(i);
+            if let Some(v) = contenu.get(src[i].path.as_path()) {
+                pile.extend(v.iter().rev());
+            }
+        }
+        tab.view = vue;
     }
 
     /// Tri du dossier : celui choisi pour lui, sinon date décroissante pour Téléchargements
@@ -1260,21 +1372,23 @@ impl App {
         let exists = Entry::stat(p);
         let mut result = None;
         for tab in &mut self.tabs {
-            if p.parent() != Some(tab.path.as_path()) {
+            if !p.parent().is_some_and(|d| tab.montre(d)) {
                 continue;
             }
+            let niveau = tab.niveau(p);
             let pos = tab.entries.iter().position(|e| e.path == p);
             let kind = match (pos, &exists) {
                 (Some(i), Some(e)) => {
-                    tab.entries[i] = e.clone();
+                    tab.entries[i] = Entry { niveau, ..e.clone() };
                     Act::Modified
                 }
                 (None, Some(e)) => {
-                    tab.entries.push(e.clone());
+                    tab.entries.push(Entry { niveau, ..e.clone() });
                     Act::Created
                 }
                 (Some(i), None) => {
                     tab.entries.remove(i);
+                    tab.replier(p);
                     tab.selected.remove(p);
                     Act::Removed
                 }
@@ -1294,11 +1408,28 @@ impl App {
         let Some(w) = self.watcher.as_mut() else { return };
         let mut want: HashMap<PathBuf, RecursiveMode> = HashMap::new();
         for t in self.tabs.iter().filter(|t| !crate::recents::is_recents(&t.path)) {
-            want.insert(t.path.clone(), RecursiveMode::NonRecursive);
+            // Dossiers dépliés : une seule surveillance, récursive. Une par dossier empêcherait de
+            // renommer celui qui les contient (Windows refuse tant qu'un descendant est ouvert).
+            let m = want.entry(t.path.clone()).or_insert(RecursiveMode::NonRecursive);
+            if !t.deplies.is_empty() {
+                *m = RecursiveMode::Recursive;
+            }
         }
         if self.s.dev {
             if let Some(r) = &self.repo {
                 want.insert(r.root.clone(), RecursiveMode::Recursive);
+                for a in r.autres_arbres() {
+                    want.insert(a.clone(), RecursiveMode::Recursive);
+                }
+            }
+        }
+        let utiles = self.tabs.iter().any(|t| !t.deplies.is_empty()).then(|| Utiles {
+            dossiers: self.tabs.iter().flat_map(|t| t.deplies.iter().chain([&t.path])).cloned().collect(),
+            racines: self.repo.iter().filter(|_| self.s.dev).flat_map(|r| r.autres_arbres().chain([&r.root])).cloned().collect(),
+        });
+        if let Ok(mut u) = self.utiles.write() {
+            if *u != utiles {
+                *u = utiles;
             }
         }
         if want == self.watched {
@@ -1342,15 +1473,19 @@ impl App {
         if evs.is_empty() {
             return;
         }
-        let tab_dirs: HashSet<PathBuf> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let tab_dirs: HashSet<PathBuf> = self.tabs.iter().flat_map(|t| t.deplies.iter().chain([&t.path])).cloned().collect();
         let root = self.repo.as_ref().map(|r| r.root.clone());
         let gi = self.repo.as_ref().and_then(|r| r.ignore.clone());
         let sel_abs = self.repo.as_ref().and_then(|r| r.selected.as_ref().map(|s| r.root.join(s)));
+        let arbres: Vec<PathBuf> = self.repo.iter().flat_map(|r| r.arbres.iter().flatten()).map(|a| a.path.clone()).filter(|a| Some(a) != root.as_ref()).collect();
         for (p, first) in evs {
             let in_tab = p.parent().map(|d| tab_dirs.contains(d)).unwrap_or(false);
             let comps: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
             if comps.iter().any(|c| c == ".git") {
                 let tail = comps.iter().skip_while(|c| *c != ".git").skip(1).cloned().collect::<Vec<_>>();
+                if tail.first().is_some_and(|s| s == "worktrees") {
+                    self.arbres_sales.get_or_insert_with(Instant::now); // arbre ajouté, retiré, commit
+                }
                 if tail.first().map(|s| s == "head" || s == "refs" || s == "merge_head").unwrap_or(false) {
                     self.git_dirty_at = Some(Instant::now());
                 }
@@ -1361,6 +1496,12 @@ impl App {
             let noisy = comps.iter().any(|c| fsx::is_build_dir(c));
             if noisy && !in_tab {
                 continue;
+            }
+            if arbres.iter().any(|a| p.starts_with(a)) {
+                self.arbres_sales.get_or_insert_with(Instant::now);
+                if !in_tab && !root.as_ref().is_some_and(|r| p.starts_with(r)) {
+                    continue;
+                }
             }
             // Fichier ignoré par git (build, cache…) : écarté avant tout accès au disque, sauf s'il
             // est dans un dossier affiché. (Règles « dossier/ » : revérifiées plus bas pour un dossier.)
@@ -1453,6 +1594,7 @@ impl App {
     }
 
     fn process_loads(&mut self) {
+        let mut relire: Vec<(u64, PathBuf)> = Vec::new();
         while let Ok(msg) = self.load_rx.try_recv() {
             match msg {
                 LoadMsg::Dir { tab, generation, res, ms } => {
@@ -1460,9 +1602,12 @@ impl App {
                     t.loading = false;
                     t.load_ms = ms;
                     match res {
-                        Ok(v) => {
+                        Ok(mut v) => {
+                            // Actualiser : les dossiers dépliés restent en place, relus juste après
+                            v.extend(t.entries.drain(..).filter(|e| e.niveau > 0));
                             t.entries = v;
                             t.error = None;
+                            relire.extend(t.deplies.iter().map(|d| (tab, d.clone())));
                         }
                         Err(e) => {
                             t.entries.clear();
@@ -1493,7 +1638,53 @@ impl App {
                     }
                     t.view_dirty = true;
                 }
+                LoadMsg::Enfants { tab, parent, res } => {
+                    let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.deplies.contains(&parent)) else { continue };
+                    match res {
+                        Ok(mut v) => {
+                            for e in &mut v {
+                                e.niveau = t.niveau(&e.path);
+                            }
+                            t.entries.retain(|e| e.path.parent() != Some(parent.as_path()));
+                            v.iter().filter(|e| e.is_dir).for_each(|e| self.dates.refresh(e.path.clone()));
+                            t.entries.extend(v);
+                            t.view_dirty = true;
+                        }
+                        Err(e) => {
+                            t.replier(&parent);
+                            if parent.exists() {
+                                self.toast(e, true);
+                            }
+                        }
+                    }
+                }
             }
+        }
+        for (tab, d) in relire {
+            self.lire_enfants(tab, d);
+        }
+    }
+
+    /// Lit le contenu d'un dossier déplié, sur un thread.
+    fn lire_enfants(&self, tab: u64, parent: PathBuf) {
+        let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = fsx::list_dir(&parent).map_err(|e| e.to_string());
+            let _ = tx.send(LoadMsg::Enfants { tab, parent, res });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Arbres de travail du dépôt : relus quand l'un d'eux change (au plus toutes les 2 s).
+    fn tick_arbres(&mut self) {
+        let Some(r) = self.repo.as_mut().filter(|_| self.s.dev) else { return };
+        let attente = self.arbres_sales.map(|t| Duration::from_secs(2).saturating_sub(t.elapsed()));
+        if r.arbres.is_none() || attente.is_some_and(|d| d.is_zero()) {
+            self.arbres_sales = None;
+            r.arbres.get_or_insert_default();
+            self.git.send(git::Req::Arbres(r.root.clone()));
+        } else if let Some(d) = attente {
+            self.ctx.request_repaint_after(d);
         }
     }
 
@@ -1570,6 +1761,11 @@ impl App {
                             }
                         }
                         None => self.repo = None,
+                    }
+                }
+                git::Resp::Arbres { root, arbres } => {
+                    if let Some(r) = self.repo.as_mut().filter(|r| r.root == root) {
+                        r.arbres = Some(arbres);
                     }
                 }
                 git::Resp::Status { root, branch, ahead, changes } => {
@@ -1965,6 +2161,7 @@ impl App {
         self.process_git();
         self.tick_settings();
         self.tick_bursts();
+        self.tick_arbres();
         self.tick_recents();
         self.tick_sync();
         self.tick_share();
@@ -2314,6 +2511,22 @@ impl App {
                 (Key::Home, isize::MIN / 2),
             ] {
                 if !self.s.grid && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+                    // liste : déplier puis entrer, replier puis remonter
+                    let t = &self.tabs[self.active];
+                    if t.arbre && i.consume_key(M::NONE, key) {
+                        let ici = t.cursor.as_ref().and_then(|c| t.view_index_of(c));
+                        if let Some((k, e)) = ici.and_then(|k| Some((k, t.entry(k)?))) {
+                            let ouvert = t.deplies.contains(&e.path);
+                            let aller = |p: &Path| Action::Select { path: p.to_path_buf(), ctrl: false, shift: false };
+                            match (key, ouvert) {
+                                (Key::ArrowRight, false) if e.is_dir => acts.push(Action::Deplier(e.path.clone(), true)),
+                                (Key::ArrowRight, true) => acts.extend(t.entry(k + 1).filter(|s| s.niveau > e.niveau).map(|s| aller(&s.path))),
+                                (Key::ArrowLeft, true) => acts.push(Action::Deplier(e.path.clone(), false)),
+                                (Key::ArrowLeft, false) if e.niveau > 0 => acts.extend(e.path.parent().map(aller)),
+                                _ => {}
+                            }
+                        }
+                    }
                     continue;
                 }
                 if i.consume_key(M::NONE, key) {
@@ -2438,6 +2651,17 @@ impl App {
                     }
                     self.active = i;
                 }
+            }
+            Action::Deplier(p, ouvrir) => {
+                let i = self.active;
+                let t = &mut self.tabs[i];
+                if !ouvrir {
+                    t.replier(&p);
+                } else if t.deplies.insert(p.clone()) {
+                    let id = t.id;
+                    self.lire_enfants(id, p);
+                }
+                self.recompute_view(i);
             }
             Action::Coffre(p) => self.coffre_montrer(p),
             Action::SetBackground(p) => {
@@ -2846,11 +3070,25 @@ impl App {
             }
             Action::ClaudeHere(p) => {
                 let dir = if p.is_dir() { p } else { p.parent().map(|x| x.to_path_buf()).unwrap_or(p) };
-                if winx::open_claude_code(&dir) {
+                if winx::open_claude_code(&dir, None) {
                     self.toast(tr!("Nouvelle session Claude Code ouverte dans l’app Claude"), false);
                 } else {
                     self.toast(tr!("App Claude introuvable : Claude Code lancé dans un terminal"), false);
                 }
+            }
+            Action::CopierDemande(t) => {
+                self.ctx.copy_text(t);
+                self.toast(tr!("Demande copiée : colle-la dans ton agent"), false);
+            }
+            Action::ClaudeDemande(dir, t) => {
+                // (toujours copiée aussi : une longue demande ne tient pas dans un lien)
+                self.ctx.copy_text(t.clone());
+                if cfg!(test) {
+                    return; // rien ne s'ouvre pendant les tests
+                }
+                let dedans = winx::claude_url(&dir, Some(&t)).contains("&q=");
+                let app = winx::open_claude_code(&dir, Some(&t));
+                self.toast(if app && dedans { tr!("Demande écrite dans Claude Code : relis-la, puis envoie") } else { tr!("Claude Code s’ouvre : colle la demande avec Ctrl+V") }, false);
             }
             Action::NativeMenu(v) => self.native_menu = Some(v),
             Action::CheckUpdate => {

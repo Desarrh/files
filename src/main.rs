@@ -12,6 +12,7 @@ mod bursts;
 mod coffre;
 mod coffre_ui;
 mod commands;
+mod commentaires;
 mod extras;
 mod filtre;
 mod fsx;

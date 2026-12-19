@@ -12,6 +12,8 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub ext: String,
     pub hidden: bool,
+    /// Profondeur sous le dossier de l'onglet (dossiers dépliés dans la liste) ; 0 = dans le dossier.
+    pub niveau: u8,
     /// Pour les résultats de recherche récursive : chemin affiché relatif.
     pub display: Option<String>,
 }
@@ -37,6 +39,7 @@ impl Entry {
             modified: meta.modified().ok(),
             ext,
             hidden: is_hidden(meta),
+            niveau: 0,
             display: None,
         }
     }

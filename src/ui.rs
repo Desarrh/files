@@ -28,6 +28,35 @@ pub fn paint_icon(ui: &Ui, c: egui::Pos2, size: f32, icon: Icon, color: Color32)
     icons::paint(ui.painter(), Rect::from_center_size(c, vec2(size, size)), icon, color);
 }
 
+/// Nom d'un élément, la partie trouvée par la recherche en accent. Dans un chemin, seul le nom
+/// (après la dernière barre) peut l'être : c'est lui qui a été cherché.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_nom(ui: &Ui, rect: Rect, x: f32, texte: &str, cherche: &str, font: FontId, color: Color32, accent: Color32, max_w: f32) {
+    if cherche.is_empty() {
+        paint_text_left(ui, rect, x, texte, font, color, max_w);
+        return;
+    }
+    let debut = texte.rfind('\\').map_or(0, |i| i + 1);
+    let marques = socle::fuzzy::highlight(&texte[debut..], cherche);
+    let mut job = egui::text::LayoutJob::default();
+    let format = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
+    // morceaux de même couleur
+    let mut morceau = texte[..debut].to_string();
+    let mut trouve = false;
+    for (i, c) in texte[debut..].chars().enumerate() {
+        let m = marques.binary_search(&i).is_ok();
+        if m != trouve {
+            job.append(&std::mem::take(&mut morceau), 0.0, format(if trouve { accent } else { color }));
+            trouve = m;
+        }
+        morceau.push(c);
+    }
+    job.append(&morceau, 0.0, format(if trouve { accent } else { color }));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(8.0));
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, color);
+}
+
 /// Décalage vertical qui centre les lettres (et non la ligne, dont les marges dépendent de la police).
 fn centrage_lettres(ui: &Ui, police: FontId) -> f32 {
     let g = ui.painter().layout_no_wrap("H".into(), police, Color32::WHITE);
@@ -224,9 +253,10 @@ impl App {
         let t = self.tab();
         let (title, n) = match &t.search {
             Some(s) => (tr!("Résultats dans {dossier}", dossier = t.title()), s.results.len()),
+            None if t.arbre && !t.deplies.is_empty() => (t.title(), t.view.iter().filter(|&&i| t.entries.get(i).is_some_and(|e| e.niveau == 0)).count()),
             None => (t.title(), t.view.len()),
         };
-        let files: u64 = if t.search.is_none() { t.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum() } else { 0 };
+        let files: u64 = if t.search.is_none() { t.propres().filter(|e| !e.is_dir).map(|e| e.size).sum() } else { 0 };
         // titre centré à 26 du haut, cartes à 54 (maquette A)
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 49.0), Sense::hover());
         let rect = Rect::from_min_size(rect.min, vec2(rect.width(), 52.0));
@@ -1062,6 +1092,8 @@ impl App {
             }
         }
         let mut acts: Vec<Action> = Vec::new();
+        let cherche = crate::filtre::Filtre::lire(&self.tabs[ai].filter).surligne().to_string();
+        let accent = self.accent_texte();
         let out = sa.show_rows(ui, row_h, n, |ui, range| {
             for vi in range {
                 let t = &self.tabs[ai];
@@ -1104,20 +1136,35 @@ impl App {
                     let bar = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 4.0), vec2(3.0, rect.height() - 8.0));
                     ui.painter().rect_filled(bar, CornerRadius::same(1), c.gamma_multiply(live_t.max(0.2)));
                 }
+                // flèche d'un dossier (déplié sur place) ; son contenu est décalé d'un cran
+                let t = &self.tabs[ai];
+                let dx = if t.arbre { 10.0 + (f32::from(e.niveau) * 18.0).min(name_w * 0.6) } else { 0.0 };
+                if t.arbre && e.is_dir {
+                    let ouvert = t.deplies.contains(&e.path);
+                    let r = Rect::from_center_size(pos2(rect.left() + 8.0 + dx, rect.center().y), vec2(20.0, row_h));
+                    let fr = ui.interact(r, ui.id().with(("deplier", &e.path)), Sense::click());
+                    #[cfg(test)]
+                    crate::tests::noter(ui, "fleche", r);
+                    paint_icon(ui, r.center(), 11.0, if ouvert { Icon::ChevronDown } else { Icon::ChevronRight }, if fr.hovered() { p.text } else { p.muted });
+                    if fr.clicked() {
+                        acts.push(Action::Deplier(e.path.clone(), !ouvert));
+                    }
+                }
+                let name_w = (name_w - dx).max(20.0);
                 // icône + nom
                 let tint = self.color_of(&e.path);
                 let icon_color = tint.unwrap_or(if e.is_dir { p.accent } else { p.muted });
-                self.paint_entry_icon(ui, pos2(rect.left() + 26.0, rect.center().y), 16.0, e, icon_color);
+                self.paint_entry_icon(ui, pos2(rect.left() + 26.0 + dx, rect.center().y), 16.0, e, icon_color);
                 // pastille de synchro, en bas à droite de l'icône
                 if let Some((icon, c)) = self.sync_badge(&e.path) {
-                    let at = pos2(rect.left() + 33.0, rect.center().y + 6.0);
+                    let at = pos2(rect.left() + 33.0 + dx, rect.center().y + 6.0);
                     ui.painter().circle_filled(at, 6.0, p.surface);
                     socle::icons::paint(ui.painter(), Rect::from_center_size(at, vec2(10.0, 10.0)), icon, c);
                 }
                 let name = if searching { e.display.clone().unwrap_or_else(|| e.name.clone()) } else { e.name.clone() };
                 let name_color = tint.unwrap_or(if e.hidden { p.muted } else { p.text });
                 if !renaming {
-                    paint_text_left(ui, rect, rect.left() + 42.0, &name, FontId::proportional(13.5), name_color, name_w);
+                    paint_nom(ui, rect, rect.left() + 42.0 + dx, &name, &cherche, FontId::proportional(13.5), name_color, accent, name_w);
                 }
                 // git
                 if has_git {
@@ -1155,7 +1202,7 @@ impl App {
                     paint_text_right(ui, rect, x_size_r, &txt, FontId::proportional(12.5), p.muted.gamma_multiply(0.85));
                 }
                 if renaming {
-                    let r_rect = Rect::from_min_max(pos2(rect.left() + 38.0, rect.top() + 2.0), pos2(rect.left() + 42.0 + name_w, rect.bottom() - 2.0));
+                    let r_rect = Rect::from_min_max(pos2(rect.left() + 38.0 + dx, rect.top() + 2.0), pos2(rect.left() + 42.0 + dx + name_w, rect.bottom() - 2.0));
                     self.rename_box(ui, r_rect, &mut acts);
                 }
                 self.row_interactions(ui, &resp, e.clone(), selected, &mut acts);
@@ -1199,6 +1246,8 @@ impl App {
         }
         let mut acts = Vec::new();
         let searching = self.tabs[ai].search.is_some() || crate::recents::is_recents(&self.tabs[ai].path);
+        let cherche = crate::filtre::Filtre::lire(&self.tabs[ai].filter).surligne().to_string();
+        let accent = self.accent_texte();
         // carte choisie / survolée : aplat clair sur le verre (maquette A), à l'opacité choisie
         let (carte_sel, carte_survol) = if self.hab.avec_image() { (self.voile(0.7, 0.10), self.voile(0.45, 0.06)) } else { (p.sel_bg, p.hover_bg) };
         let out = sa.show_rows(ui, cell_h, rows, |ui, range| {
@@ -1275,7 +1324,7 @@ impl App {
                         self.rename_box(ui, name_rect, &mut acts);
                     } else {
                         let font = if selected { FontId::new(13.0, socle::theme::bold()) } else { FontId::proportional(13.0) };
-                        paint_text_left(ui, name_rect, name_rect.left(), &name, font, tint.unwrap_or(p.text), name_rect.width());
+                        paint_nom(ui, name_rect, name_rect.left(), &name, &cherche, font, tint.unwrap_or(p.text), accent, name_rect.width());
                     }
                     let meta = if e.is_dir { tr!("Dossier").to_string() } else { fsx::human_size(e.size) };
                     let meta_rect = name_rect.translate(vec2(0.0, 18.0 * k));
@@ -1523,7 +1572,7 @@ impl App {
         }
         let Some(e) = focus else {
             ui.label(RichText::new(t.title()).size(15.0).strong());
-            ui.label(RichText::new(tr!("{n} élément|{n} éléments", n = t.entries.len())).color(p.muted));
+            ui.label(RichText::new(tr!("{n} élément|{n} éléments", n = t.propres().count())).color(p.muted));
             return;
         };
         // Coffre : aucun aperçu (contenu chiffré), juste de quoi l'ouvrir.
@@ -1951,7 +2000,8 @@ impl App {
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 );
-                let ctrl_enter = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+                // (Ctrl+Entrée dans une remarque l'ajoute : il ne doit pas aussi committer)
+                let ctrl_enter = self.remarques.saisie.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     let can = n > 0 && !repo.msg.trim().is_empty() && repo.busy.is_none();
                     let label = repo.busy.unwrap_or("");
@@ -1970,6 +2020,7 @@ impl App {
                     ui.label(RichText::new(m).size(12.0).color(if *ok { p.add } else { p.del }));
                 }
             });
+        self.draw_remarques(ui);
         // Passe d'agent affichée : son diff cumulé remplace celui du fichier.
         if let Some(id) = self.burst_view.filter(|id| self.bursts.get(*id).is_some()) {
             self.draw_burst_diff(ui, id, &mut acts);
@@ -2021,7 +2072,7 @@ impl App {
                 ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Pas de différence texte (fichier binaire ou vide)")).color(p.muted)));
                 return;
             }
-            diff_view(ui, &p, &repo.diff, "diff_scroll");
+            diff_view(ui, &p, &repo.diff, "diff_scroll", &repo.root, sel.as_deref(), &mut self.remarques);
         });
         self.actions.extend(acts);
     }
@@ -2057,13 +2108,15 @@ impl App {
                 });
             });
         });
+        let Some(root) = self.bursts.get(id).map(|b| b.root.clone()) else { return };
+        let remarques = &mut self.remarques;
         egui::CentralPanel::default().frame(Frame::new().fill(p.code)).show(ui, |ui| match &self.burst_diff {
             Some((i, lines, _, _)) if *i == id => {
                 if lines.is_empty() {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Pas de différence texte (fichiers binaires, ou passe sans instantané git)")).color(p.muted)));
                 } else {
-                    diff_view(ui, &p, lines, "burst_diff_scroll");
+                    diff_view(ui, &p, lines, "burst_diff_scroll", &root, None, remarques);
                 }
             }
             _ => {
@@ -2332,6 +2385,8 @@ impl App {
             geste(tr!("Déplacer vers un dossier (copier avec Ctrl)"), "Glisser"),
             geste(tr!("Ouvrir un dossier dans un onglet"), "Clic molette"),
             geste(tr!("Étendre la sélection"), "Maj+flèches"),
+            geste(tr!("Déplier ou replier un dossier dans la liste"), "→ / ←"),
+            geste(tr!("Filtrer par type, extension, taille ou date"), "type:image ext:pdf size:>10mb dm:7d"),
         ]);
         socle::ui::help_window(&ctx, &p, &mut self.show_help, &help);
     }
@@ -2382,18 +2437,25 @@ fn burst_when(b: &crate::bursts::Burst) -> String {
     if b.open() { tr!("{debut} → en cours", debut = t(b.start)) } else { format!("{} → {}", t(b.start), t(b.end)) }
 }
 
-/// Lignes d'un diff (fichier seul ou passe de plusieurs fichiers), virtualisées.
-fn diff_view(ui: &mut Ui, p: &socle::theme::Palette, lines: &[crate::git::DiffLine], salt: &str) {
+/// Lignes d'un diff (fichier seul ou passe de plusieurs fichiers), virtualisées. Cliquer sur une
+/// ligne, glisser ou Maj+clic : remarque sur ces lignes (voir `commentaires.rs`).
+fn diff_view(ui: &mut Ui, p: &socle::theme::Palette, lines: &[crate::git::DiffLine], salt: &str, root: &std::path::Path, seul: Option<&str>, rq: &mut crate::commentaires::Remarques) {
     let line_h = 19.0;
     let font = FontId::monospace(12.5);
     let max_chars = lines.iter().map(|l| l.text.len()).max().unwrap_or(40);
     let width = (max_chars as f32 * 7.4 + 110.0).max(ui.available_width());
     egui::ScrollArea::both().auto_shrink([false, false]).id_salt(salt).show_rows(ui, line_h, lines.len(), |ui, range| {
         ui.set_min_width(width);
+        let mut fichier = crate::commentaires::fichier_de(lines, range.start.min(lines.len() - 1), seul);
+        let bord = ui.clip_rect().left();
+        let (maj, tenu, souris) = ui.input(|i| (i.modifiers.shift, i.pointer.primary_down(), i.pointer.latest_pos()));
         for i in range {
             let l = &lines[i];
-            let (rect, _) = ui.allocate_exact_size(vec2(width, line_h), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, line_h), Sense::click_and_drag());
+            #[cfg(test)]
+            crate::tests::noter(ui, "diff", rect);
             if l.kind == LineKind::File {
+                fichier = Some(&l.text);
                 ui.painter().rect_filled(rect, CornerRadius::ZERO, p.side);
                 ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, &l.text, FontId::monospace(12.5), p.accent);
                 continue;
@@ -2405,6 +2467,31 @@ fn diff_view(ui: &mut Ui, p: &socle::theme::Palette, lines: &[crate::git::DiffLi
                 LineKind::Ctx | LineKind::File => (Color32::TRANSPARENT, p.text, ""),
             };
             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+            if l.kind != LineKind::Hunk {
+                let visee = rq.saisie.as_ref().is_some_and(|r| r.vise(root, fichier, l));
+                if visee {
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, p.accent.gamma_multiply(0.18));
+                }
+                if visee || rq.liste.iter().any(|r| r.vise(root, fichier, l)) {
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(bord, rect.top()), vec2(3.0, line_h)), CornerRadius::ZERO, p.accent);
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    paint_icon(ui, pos2(bord + 12.0, rect.center().y), 12.0, Icon::Plus, p.accent);
+                }
+                // début : clic ou glisser ; suite : Maj+clic, ou pointeur tenu sur une autre ligne
+                let suite = resp.clicked() && maj && rq.ancre.is_some() || tenu && rq.glisse && souris.is_some_and(|s| rect.y_range().contains(s.y));
+                let debut = !suite && (resp.drag_started() || resp.clicked());
+                if debut {
+                    (rq.ancre, rq.glisse) = (Some(i), resp.drag_started());
+                }
+                if debut || suite {
+                    if let Some(r) = rq.ancre.and_then(|a| crate::commentaires::viser(root, lines, seul, a, i)) {
+                        rq.commencer(r);
+                    }
+                }
+                rq.glisse &= tenu;
+            }
             let no = l.new_no.or(l.old_no).map(|n| n.to_string()).unwrap_or_default();
             ui.painter().text(pos2(rect.left() + 44.0, rect.center().y), Align2::RIGHT_CENTER, no, font.clone(), p.muted);
             ui.painter().text(pos2(rect.left() + 56.0, rect.center().y), Align2::LEFT_CENTER, sign, font.clone(), fg);

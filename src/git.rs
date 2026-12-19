@@ -65,6 +65,19 @@ pub struct DiffLine {
     pub text: String,
 }
 
+/// Un arbre de travail (`git worktree`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arbre {
+    pub path: PathBuf,
+    /// Branche, ou début du commit si HEAD est détaché.
+    pub branche: String,
+    /// `None` : statut illisible.
+    pub changements: Option<usize>,
+}
+
+/// Arbres montrés au plus (chacun coûte un `git status`).
+const ARBRES_MAX: usize = 20;
+
 pub enum Req {
     Detect(PathBuf),
     Status(PathBuf),
@@ -73,6 +86,8 @@ pub enum Req {
     Push(PathBuf),
     Restore { root: PathBuf, rel: String, untracked: bool },
     Init(PathBuf),
+    /// Arbres de travail du dépôt, avec leur nombre de changements.
+    Arbres(PathBuf),
     /// Instantané (rafales d'agent) : `why` = 0 pour la base du dépôt, sinon l'id de la passe close.
     Snapshot { root: PathBuf, base: Option<String>, files: Vec<String>, why: u64 },
     BurstDiff { root: PathBuf, id: u64, before: String, after: Option<String>, files: Vec<String> },
@@ -94,6 +109,7 @@ pub enum Req {
 
 pub enum Resp {
     Detected { path: PathBuf, root: Option<PathBuf> },
+    Arbres { root: PathBuf, arbres: Vec<Arbre> },
     Status { root: PathBuf, branch: String, ahead: String, changes: Vec<Change> },
     Diff { rel: String, lines: Vec<DiffLine> },
     Done { what: &'static str, ok: bool, msg: String, root: PathBuf },
@@ -114,23 +130,25 @@ impl Git {
         let (res_tx, rx) = unbounded();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // Push (réseau, parfois long) sur son propre thread : le statut et les diffs continuent.
-            let spawn_push = |root: PathBuf| {
+            // Push (réseau) et arbres de travail (un statut chacun), parfois longs : sur leur propre
+            // thread, le statut et les diffs continuent.
+            let a_part = |req: &Req| matches!(req, Req::Push(_) | Req::Arbres(_));
+            let spawn = |req: Req| {
                 let (tx, ctx) = (res_tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(handle(Req::Push(root)));
+                    let _ = tx.send(handle(req));
                     ctx.request_repaint();
                 });
             };
             while let Ok(mut req) = req_rx.recv() {
-                if let Req::Push(root) = req {
-                    spawn_push(root);
+                if a_part(&req) {
+                    spawn(req);
                     continue;
                 }
                 // Garder seulement la dernière demande de statut/diff en attente.
                 while let Ok(next) = req_rx.try_recv() {
-                    if let Req::Push(root) = next {
-                        spawn_push(root);
+                    if a_part(&next) {
+                        spawn(next);
                         continue;
                     }
                     let replaceable = matches!(req, Req::Status(_) | Req::Diff { .. } | Req::Detect(_));
@@ -187,6 +205,10 @@ fn handle(req: Req) -> Resp {
             Resp::Detected { path, root }
         }
         Req::Status(root) => status(root),
+        Req::Arbres(root) => {
+            let arbres = arbres(&root);
+            Resp::Arbres { root, arbres }
+        }
         Req::Diff { root, rel, untracked } => {
             let text = if untracked {
                 let mut c = git(&root);
@@ -631,6 +653,37 @@ fn done(what: &'static str, r: Result<String, String>, root: PathBuf) -> Resp {
         Ok(s) => Resp::Done { what, ok: true, msg: s.lines().next().unwrap_or("").to_string(), root },
         Err(e) => Resp::Done { what, ok: false, msg: e.lines().next().unwrap_or(tr!("erreur")).to_string(), root },
     }
+}
+
+/// `git worktree list --porcelain` : (chemin, branche), sans les dépôts nus ni les arbres disparus.
+fn lire_arbres(texte: &str) -> Vec<(PathBuf, String)> {
+    texte
+        .replace('\r', "")
+        .split("\n\n")
+        .filter(|bloc| !bloc.lines().any(|l| l == "bare" || l.starts_with("prunable")))
+        .filter_map(|bloc| {
+            let champ = |c: &str| bloc.lines().find_map(|l| l.strip_prefix(c));
+            let path = PathBuf::from(champ("worktree ")?.replace('/', "\\"));
+            let branche = champ("branch ").map(|b| b.trim_start_matches("refs/heads/").to_string());
+            Some((path, branche.or_else(|| Some(champ("HEAD ")?.chars().take(7).collect()))?))
+        })
+        .collect()
+}
+
+pub fn arbres(root: &Path) -> Vec<Arbre> {
+    let mut c = git(root);
+    c.args(["worktree", "list", "--porcelain"]);
+    lire_arbres(&out(c).unwrap_or_default())
+        .into_iter()
+        .take(ARBRES_MAX)
+        .map(|(path, branche)| {
+            // (sans verrou : un agent travaille peut-être dans cet arbre)
+            let mut c = git(&path);
+            c.env("GIT_OPTIONAL_LOCKS", "0").args(["status", "--porcelain", "-uall"]);
+            let changements = out(c).ok().map(|s| s.lines().count());
+            Arbre { path, branche, changements }
+        })
+        .collect()
 }
 
 fn status(root: PathBuf) -> Resp {

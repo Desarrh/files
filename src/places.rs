@@ -398,6 +398,16 @@ impl App {
                             let name = r.root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                             let root = r.root.clone();
                             self.side_item(ui, Icon::Git, &name, &root, None, &mut acts, |_, _, _| {});
+                            // (un seul arbre : rien de plus à montrer)
+                            if let Some(arbres) = r.arbres.as_ref().filter(|a| a.len() > 1) {
+                                self.section(ui, tr!("Arbres de travail"), &mut acts, None);
+                                for a in arbres {
+                                    // (arbre ouvert : compté en direct par la vue)
+                                    let n = if a.path == r.root && r.loaded { Some(r.changes.len()) } else { a.changements };
+                                    let droite = n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default();
+                                    self.side_item_n(ui, Icon::Git, &a.branche, &droite, &a.path, None, &mut acts, |_, _, _| {});
+                                }
+                            }
                         }
                     }
                     // Accès rapide : glisser un dossier sur le titre l'ajoute ; glisser une entrée la déplace.
@@ -612,6 +622,22 @@ impl App {
         acts: &mut Vec<Action>,
         extra_menu: impl FnOnce(&App, &mut Ui, &mut Vec<Action>),
     ) -> egui::Response {
+        self.side_item_n(ui, icon, name, "", path, drag, acts, extra_menu)
+    }
+
+    /// Comme `side_item`, avec un nombre à droite (changements d'un arbre de travail).
+    #[allow(clippy::too_many_arguments)]
+    fn side_item_n(
+        &self,
+        ui: &mut Ui,
+        icon: Icon,
+        name: &str,
+        droite: &str,
+        path: &PathBuf,
+        drag: Option<SideDrag>,
+        acts: &mut Vec<Action>,
+        extra_menu: impl FnOnce(&App, &mut Ui, &mut Vec<Action>),
+    ) -> egui::Response {
         let p = self.pal;
         let cur = &self.tab().path;
         let on = cur == path;
@@ -636,7 +662,10 @@ impl App {
         let color = self.color_of(path);
         crate::ui::paint_icon(ui, pos2(rect.left() + 22.0, rect.center().y), 17.0, icon, color.unwrap_or(if on { p.accent } else { p.muted }));
         let font = if on { FontId::new(13.5, socle::theme::bold()) } else { FontId::proportional(13.5) };
-        socle::ui::paint_text_left(ui, rect, rect.left() + 40.0, name, font, color.unwrap_or(p.text), rect.width() - 46.0);
+        socle::ui::paint_text_left(ui, rect, rect.left() + 40.0, name, font, color.unwrap_or(p.text), rect.width() - 46.0 - if droite.is_empty() { 0.0 } else { 14.0 + 8.0 * droite.len() as f32 });
+        if !droite.is_empty() {
+            socle::ui::paint_text_right(ui, rect, rect.right() - 12.0, droite, FontId::proportional(12.5), p.live);
+        }
         if r.clicked() {
             acts.push(Action::Navigate(path.clone()));
         }
