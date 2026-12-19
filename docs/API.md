@@ -69,8 +69,8 @@ Files is a window application, so capture or pipe its output; typed alone in a c
 ```powershell
 # PowerShell 7
 $r = Files.exe --api '{"cmd":"state"}' | ConvertFrom-Json
-# Windows PowerShell 5.1 removes inner quotes: escape them
-$r = Files.exe --api '{\"cmd\":\"state\"}' | ConvertFrom-Json
+# Windows PowerShell 5.1 mangles inner quotes: send the request on standard input (write accents as \u00e9)
+$r = '{"cmd":"search","query":"size:>1gb"}' | Files.exe --api - | ConvertFrom-Json
 ```
 
 ```bash
