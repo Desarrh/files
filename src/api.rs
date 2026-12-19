@@ -89,8 +89,22 @@ fn lire(json: &str) -> Result<Demande, Value> {
 pub fn client(app: &str, arg: Option<&str>) -> i32 {
     let v = demander(app, arg).unwrap_or_else(|e| e);
     use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{v}");
+    let _ = writeln!(std::io::stdout(), "{}", ascii(&v.to_string()));
     code_de(&v)
+}
+
+/// Lettres accentuées en `\\uXXXX` : le JSON reste juste quelle que soit la page de codes de la
+/// console (Windows PowerShell lit la sortie d'un programme dans celle de la machine).
+fn ascii(json: &str) -> String {
+    let mut s = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            s.push(c);
+        } else {
+            c.encode_utf16(&mut [0; 2]).iter().for_each(|u| s += &format!("\\u{u:04x}"));
+        }
+    }
+    s
 }
 
 fn demander(app: &str, arg: Option<&str>) -> Result<Value, Value> {
@@ -403,5 +417,8 @@ mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), b"intact");
         assert_eq!(demander(&format!("FilesAbsent{}", std::process::id()), Some(r#"{"cmd":"state"}"#)).map_err(|e| code_de(&e)), Err(3));
         let _ = std::fs::remove_file(f);
+        let v = json!("été 🎉 \\ \"");
+        assert!(ascii(&v.to_string()).is_ascii());
+        assert_eq!(serde_json::from_str::<Value>(&ascii(&v.to_string())).unwrap(), v);
     }
 }
