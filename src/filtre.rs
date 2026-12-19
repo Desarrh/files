@@ -152,6 +152,7 @@ impl Filtre {
         self.date
     }
 
+    #[allow(dead_code)] // (affichage à venir)
     /// Partie du nom à surligner : le texte, sinon le plus long morceau d'un motif.
     pub fn surligne(&self) -> &str {
         if self.texte.is_empty() { self.morceau() } else { &self.texte }
