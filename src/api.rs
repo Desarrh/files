@@ -141,7 +141,7 @@ fn demander(app: &str, arg: Option<&str>) -> Result<Value, Value> {
 /// Crée le tube de réponse (local, une seule connexion) et le lit sur un fil.
 fn tube_de_reponse(nom: &str) -> Option<std::sync::mpsc::Receiver<String>> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
     use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
     let w: Vec<u16> = nom.encode_utf16().chain(Some(0)).collect();
@@ -156,7 +156,8 @@ fn tube_de_reponse(nom: &str) -> Option<std::sync::mpsc::Receiver<String>> {
     std::thread::spawn(move || {
         let f = unsafe {
             let h = h as windows_sys::Win32::Foundation::HANDLE;
-            if ConnectNamedPipe(h, std::ptr::null_mut()) == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
+            // (déjà connecté, ou même déjà reparti : sa réponse attend dans le tube)
+            if ConnectNamedPipe(h, std::ptr::null_mut()) == 0 && !matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA) {
                 return;
             }
             std::fs::File::from_raw_handle(h as _)
@@ -415,6 +416,13 @@ mod tests {
         repondre(nom, Reponse::Prete(json!(gros)));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), json!(gros).to_string());
         assert_eq!(std::fs::read(&f).unwrap(), b"intact");
+        // réponse plus rapide que l'écoute du client : jamais perdue
+        for i in 0..300 {
+            let nom = format!("{TUBE}{:032x}", (u128::from(std::process::id()) << 32) + i);
+            let rx = tube_de_reponse(&nom).unwrap();
+            repondre(nom, Reponse::Prete(json!(i)));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).as_deref(), Ok(i.to_string().as_str()));
+        }
         assert_eq!(demander(&format!("FilesAbsent{}", std::process::id()), Some(r#"{"cmd":"state"}"#)).map_err(|e| code_de(&e)), Err(3));
         let _ = std::fs::remove_file(f);
         let v = json!("été 🎉 \\ \"");
