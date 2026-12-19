@@ -2011,41 +2011,43 @@ impl App {
         let p = self.pal;
         let mut acts = Vec::new();
         let Some(repo) = self.repo.as_mut() else { return };
-        // Zone de commit (en bas)
-        egui::Panel::bottom("commit")
-            .frame(Frame::NONE.inner_margin(Margin::same(14)))
-            .show(ui, |ui| {
-                let n = repo.included().len();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Commit").strong());
-                    ui.label(RichText::new(tr!("sur {branche}", branche = repo.branch)).color(p.muted).monospace().size(12.0));
-                });
-                ui.add(
-                    egui::TextEdit::multiline(&mut repo.msg)
-                        .hint_text(tr!("Message de commit (Ctrl+Entrée pour valider)"))
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY),
-                );
-                // (Ctrl+Entrée dans une remarque l'ajoute : il ne doit pas aussi committer)
-                let ctrl_enter = self.remarques.saisie.is_none() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    let can = n > 0 && !repo.msg.trim().is_empty() && repo.busy.is_none();
-                    let label = repo.busy.unwrap_or("");
-                    let btn = egui::Button::new(RichText::new(if label.is_empty() { tr!("Commit {n} fichier|Commit {n} fichiers", n = n) } else { label.to_string() }).color(p.on_accent).strong())
-                        .fill(p.accent)
-                        .min_size(vec2(160.0, 36.0));
-                    if ui.add_enabled(can, btn).clicked() || (can && ctrl_enter) {
-                        acts.push(Action::GitCommit);
+        // Zone de commit (en bas) ; elle laisse sa place à la remarque qu'on écrit, pour que les lignes
+        // choisies restent visibles (et Ctrl+Entrée n'a alors qu'un sens)
+        if self.remarques.saisie.is_none() {
+            egui::Panel::bottom("commit")
+                .frame(Frame::NONE.inner_margin(Margin::same(14)))
+                .show(ui, |ui| {
+                    let n = repo.included().len();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Commit").strong());
+                        ui.label(RichText::new(tr!("sur {branche}", branche = repo.branch)).color(p.muted).monospace().size(12.0));
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut repo.msg)
+                            .hint_text(tr!("Message de commit (Ctrl+Entrée pour valider)"))
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    let ctrl_enter = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        let can = n > 0 && !repo.msg.trim().is_empty() && repo.busy.is_none();
+                        let label = repo.busy.unwrap_or("");
+                        let btn = egui::Button::new(RichText::new(if label.is_empty() { tr!("Commit {n} fichier|Commit {n} fichiers", n = n) } else { label.to_string() }).color(p.on_accent).strong())
+                            .fill(p.accent)
+                            .min_size(vec2(160.0, 36.0));
+                        if ui.add_enabled(can, btn).clicked() || (can && ctrl_enter) {
+                            acts.push(Action::GitCommit);
+                        }
+                        let push_label = if repo.ahead.contains(tr!("en avance de")) { format!("Push ({})", repo.ahead) } else { "Push".into() };
+                        if ui.add_enabled(repo.busy.is_none(), egui::Button::new(push_label).min_size(vec2(0.0, 36.0))).clicked() {
+                            acts.push(Action::GitPush);
+                        }
+                    });
+                    if let Some((m, ok)) = &repo.last {
+                        ui.label(RichText::new(m).size(12.0).color(if *ok { p.add } else { p.del }));
                     }
-                    let push_label = if repo.ahead.contains(tr!("en avance de")) { format!("Push ({})", repo.ahead) } else { "Push".into() };
-                    if ui.add_enabled(repo.busy.is_none(), egui::Button::new(push_label).min_size(vec2(0.0, 36.0))).clicked() {
-                        acts.push(Action::GitPush);
-                    }
                 });
-                if let Some((m, ok)) = &repo.last {
-                    ui.label(RichText::new(m).size(12.0).color(if *ok { p.add } else { p.del }));
-                }
-            });
+        }
         self.draw_remarques(ui);
         // Passe d'agent affichée : son diff cumulé remplace celui du fichier.
         if let Some(id) = self.burst_view.filter(|id| self.bursts.get(*id).is_some()) {
