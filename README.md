@@ -83,6 +83,10 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 
 **Browsing**
 - Tabs, back/forward/up, clickable breadcrumb (or type a path), quick access, pinned folders, drives with free space
+- **Expand folders in place** in the detailed list: click the arrow, or <kbd>→</kbd> / <kbd>←</kbd>. Expanded folders stay live
+- **Tabs, several windows, or both** (`⋯` menu → *Open in*): <kbd>Ctrl</kbd>+<kbd>N</kbd> opens a window, drag files from one to the other,
+  right-click a tab (or drag it out) to give it its own window. Without tabs, each folder you open gets a window. All windows
+  share one process, one index and the same settings
 - Detailed list (natural sort, date, type, size) or thumbnail grid; a folder's date is that of the newest item inside it (computed in the background); sorting by date mixes files and folders, newest first in Downloads; each folder remembers its sort; preview pane (image, video frame, text/code)
 - <kbd>Space</kbd>: quick look in Lecteur universel when it is installed (toggle in the `⋯` menu), otherwise the
   built-in full-screen preview, arrow keys to flip through files
@@ -92,7 +96,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - **Search filters**, in the folder filter, the recursive search and <kbd>Ctrl</kbd>+<kbd>P</kbd>, mixed freely with text:
   `type:image` (also `folder`, `video`, `audio`, `document`, `archive`, `code`, `app`), `ext:png,jpg`, `size:>10mb`
   (`<500kb`, `1gb..5gb`), `dm:7d` (modified in the last 7 days; `24h`, `today`, `2026-12`, `<2026-01-01`, `>30d` for older),
-  and wildcards on the whole name: `report*.pdf`, `img_????.png`
+  and wildcards on the whole name: `report*.pdf`, `img_????.png`. The matching part of each name is colored
 - Address bar autocomplete (sub-folders and frequent folders); command palette <kbd>Ctrl</kbd>+<kbd>K</kbd> with every action
 - **Recent files everywhere**: a *Recent* tab listing the 300 files modified last on all your fixed drives
   (exports, captures, downloads), live. Skips AppData, ProgramData, Program Files, Steam libraries, temp, hidden
@@ -129,6 +133,9 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 **Dev view** (switch with the Bureau / Dev toggle)
 - Git changes with +/− line counts, checkboxes to pick what goes into the commit, diff of the selected file
 - Commit (<kbd>Ctrl</kbd>+<kbd>Enter</kbd>), push, restore a file
+- **Comment a diff and send it back to your agent**: click a line (or drag over several), type, then *Copy as request* or *Open
+  Claude Code here*: file, lines and code are included, you only press send
+- **Git worktrees** in the sidebar, with their branch and number of changes, updated live
 - Live activity feed (last 300 changes): every file created / modified / deleted, files ignored by the root
   `.gitignore` hidden (nested `.gitignore` files are not read)
 - **Agent passes**: changes made in a row (by an AI agent, a build…) are grouped into passes (20 s of silence
@@ -261,7 +268,8 @@ Shared code (theme, icons, widgets, image decoders, settings, single instance, s
 | `src/bursts.rs` | Agent passes (grouping, snapshots) |
 | `src/thumbs.rs` | Thumbnails (socle decoders + disk cache, Windows thumbnail provider) |
 | `src/ops.rs` | File operation queue with undo |
-| `src/git.rs` | Git status, diff, commit, push, pass snapshots |
+| `src/commentaires.rs` | Comments on a diff, turned into a request for an agent |
+| `src/git.rs` | Git worktrees, status, diff, commit, push, pass snapshots |
 | `src/places.rs` | Sidebar: custom quick access, pinned groups, color labels |
 | `src/sysicons.rs` | Windows icons (background loading, per-type cache) |
 | `src/synchro.rs` | Folder sync: Syncthing download, start, local REST API, invites, versions, conflicts |

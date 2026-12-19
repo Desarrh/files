@@ -12,7 +12,7 @@ delete anything. Vault files (`.coffre`) are treated as if they did not exist.
 |---|---|
 | `{"cmd":"state"}` | Windows, tabs, current folder, filter, selected files, state of the search index |
 | `{"cmd":"search","query":"invoice","limit":20}` | File and folder names on all fixed drives, best match first. `query`: 2 characters or more. `limit`: 1 to 200, 20 by default |
-| `{"cmd":"open","path":"C:\\Projects"}` | Opens a folder: the tab that already shows it, or a new one |
+| `{"cmd":"open","path":"C:\\Projects"}` | Opens a folder: the tab that already shows it, or a new one (a new window if tabs are turned off) |
 | `{"cmd":"reveal","path":"C:\\Projects\\a.txt"}` | Shows a file or folder inside its parent folder, selected and highlighted |
 
 `open` and `reveal` leave the user's current window in front. Add `"focus":true` only if the user asked to see Files
@@ -42,6 +42,8 @@ now. Relative paths are resolved from the folder the command runs in. Unknown co
 ```
 
 - The output is plain ASCII: accented letters come as `\u00e9`, so it survives any console code page.
+- `windows` lists every open window; `active` is the last one used, and the one that gets new tabs. A window keeps its
+  `id` until it is closed.
 - Dates are Unix seconds. `size` is `null` for a folder.
 - `kind` is `folder`, or `recent` for the Recent tab (its `path` is `null`).
 - `mode` is `desktop` or `dev`; `view` is `list`, `grid` or `map`.

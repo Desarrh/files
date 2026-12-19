@@ -53,7 +53,7 @@ Profil release : `lto = "thin"`, `codegen-units = 4`, `strip = true`. En dev, d�
 
 | Fichier | Rôle |
 |---|---|
-| `src/main.rs` | Boucle winit, rendu CPU (egui → tessellation → rastériseur → softbuffer), glisser-sortir OLE, menu natif, mode test (`socle::testmode`) |
+| `src/main.rs` | Boucle winit, une ou plusieurs fenêtres (`Runner` / `Fenetre`), rendu CPU (egui → tessellation → rastériseur → softbuffer), glisser-sortir OLE, menu natif, mode test (`socle::testmode`) |
 | `src/app.rs` | État (`App`, `Tab`, `Repo`, `Settings`), actions (`enum Action`), suivi live, tri/filtre, git, raccourcis clavier |
 | `src/ui.rs` | Dessin : onglets, barre d'outils, barre latérale, liste et grille virtualisées, double volet, aperçu, vue Dev, fenêtres |
 | `src/extras.rs` | Palette « Aller à » (Ctrl+P), aperçu plein écran (Espace), renommage en lot |
@@ -66,6 +66,7 @@ Profil release : `lto = "thin"`, `codegen-units = 4`, `strip = true`. En dev, d�
 | `src/index.rs` | Index global des noms de fichiers (Ctrl+P) avec date de modification et taille approchée (un octet logarithmique pris sur le remplissage du nœud : 0 octet de plus ; la borne exacte est vérifiée sur le disque), sauvegardé sur disque (`EXPLIDX3`, v1 et v2 relues) |
 | `src/filtre.rs` | Recherche à filtres (`type:` `ext:` `size:` `dm:`, jokers), commune au filtre du dossier, à la recherche récursive, à Ctrl+P et à l'API |
 | `src/api.rs` | Interface JSON pour agents (`Files.exe --api`, mode d'emploi `docs/API.md`) : la demande passe par le tube d'instance, la réponse par un tube à usage unique créé par le client (`\\.\pipe\Files-api-<128 bits>`, seul nom accepté) ; traitée dans `user_event`, donc aussi fenêtre réduite ; lecture, `open`, `reveal`, jamais d'écriture ; coffres traités comme absents |
+| `src/commentaires.rs` | Remarques sur un diff (vue Dev) et demande prête pour l'agent ; en mémoire seulement |
 | `src/bloque.rs` | Programmes qui utilisent un fichier (Restart Manager, sans admin), appelé par `ops.rs` quand une opération échoue ; ne ferme rien |
 | `src/recents.rs` | Récents partout (E2) : onglet virtuel `::Récents`, surveillance en direct des disques fixes, filtres de bruit |
 | `src/bursts.rs` | Rafales d'agent (E1) : regroupement des changements d'un dépôt en passes, instantanés avant/après |
@@ -81,6 +82,18 @@ Profil release : `lto = "thin"`, `codegen-units = 4`, `strip = true`. En dev, d�
 | `src/viewer.rs` | Lien avec le lecteur universel (ouvrir, aperçu via `--apercu`, `--formats`, `--convert`) |
 | `src/mesure.rs` | Banc de mesure, mode test seulement (`EXPLORATEUR_MESURE`, `EXPLORATEUR_DEFILER`) : 1re image, dossier affiché, temps par image en défilant (§ 4, Habillage) |
 | `src/tests.rs` | Tests unitaires (`cargo test --release`) + 3 benchmarks et 4 captures sans fenêtre, ignorés par défaut (`bench_affichage` : 10 000 fichiers) ; bancs de l’intégration Windows dans `src/shellwin.rs` (§ 6, explorateur par défaut) |
+
+**Plusieurs fenêtres** : un seul processus, un seul fil d'interface ; chaque `Fenetre` a son contexte egui et son
+`App`. La première (`App::principale`) enregistre les réglages, cherche les mises à jour et suit la synchro ; si on la
+ferme, la suivante prend sa place (`App::succeder`). Index et « Récents » sont partagés (`Arc`, `Rc`) ; ce qui leur
+survit réveille la première par `CTX_COMMUN`. Réglages communs fusionnés clé par clé (`App::changements`,
+`recevoir_reglages`) : seuls onglets, vue et taille sont propres à une fenêtre (`PROPRES`, `AutreFenetre`, rouverts au
+lancement). Glisser d'une fenêtre à l'autre passe par le glisser-déposer de Windows, comme vers une autre appli.
+**Dossiers dépliés** : leur contenu est dans `Tab::entries` avec `niveau` > 0, la vue reste une liste plate
+virtualisée. Une seule surveillance récursive sur le dossier de l'onglet (une par dossier déplié empêcherait de renommer
+leurs parents), filtrée avant de réveiller l'interface (`App::utiles`).
+**Arbres de travail** : `git worktree list` et un `git status` sans verrou par arbre, sur un thread, quand un de leurs
+fichiers change (2 s au plus), jamais de sondage.
 
 **Flux de données** : à chaque image, `App::tick()` vide les canaux (chargements de dossiers, événements
 `notify`, résultats git, opérations, miniatures, tailles, index, mises à jour, dossiers reçus d'une 2ᵉ instance),
