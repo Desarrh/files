@@ -100,13 +100,16 @@ impl Filtre {
     fn lire_a(saisie: &str, maintenant: SystemTime) -> Filtre {
         let mut f = Filtre::default();
         let mut libres: Vec<&str> = Vec::new();
+        let mut filtres = false;
         let bas = saisie.to_lowercase();
         for mot in bas.split_whitespace() {
             let (cle, val) = mot.split_once(':').unwrap_or(("", mot));
             // (valeur pas encore tapée : le filtre attend)
             let vide = val.trim_start_matches(['<', '>', '=']).is_empty();
+            let connue = matches!(cle, "type" | "ext" | "size" | "taille" | "dm" | "date");
+            filtres |= connue || mot.contains(['*', '?']);
             match cle {
-                "type" | "ext" | "size" | "taille" | "dm" | "date" if vide => {}
+                _ if connue && vide => {}
                 "type" => {
                     for v in val.split(',').filter(|v| !v.is_empty()) {
                         match TYPES.iter().find(|t| t.0 == v).or_else(|| TYPES.iter().find(|t| t.0.starts_with(v))) {
@@ -129,7 +132,7 @@ impl Filtre {
             }
         }
         // sans aucun filtre : la saisie telle quelle (espaces compris), comme avant
-        f.texte = if f.simple() { bas.trim().to_string() } else { libres.join(" ") };
+        f.texte = if filtres { libres.join(" ") } else { bas.trim().to_string() };
         f
     }
 

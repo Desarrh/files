@@ -42,7 +42,7 @@ const INCONNUE: u8 = 255;
 
 /// Taille sur une échelle logarithmique : 5 crans par doublement (0 = fichier vide).
 fn code_taille(t: u64) -> u8 {
-    if t == 0 { 0 } else { ((t as f64).log2() * 5.0) as u8 + 1 }
+    if t == 0 { 0 } else { ((t as f64).log2() * 5.0).min(252.0) as u8 + 1 }
 }
 
 impl Node {

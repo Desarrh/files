@@ -1,6 +1,6 @@
 [package]
 name = "explorateur"
-version = "0.18.3"
+version = "0.19.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Fast, lightweight file explorer for Windows with live updates"
