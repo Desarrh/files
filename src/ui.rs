@@ -114,6 +114,7 @@ impl App {
             });
         self.draw_drag_ghost(ui);
         self.draw_confirm(ui);
+        self.draw_blocage(ui);
         self.draw_sync_windows(ui);
         self.draw_share_windows(ui);
         self.draw_coffre(ui);
@@ -2265,6 +2266,49 @@ impl App {
             Some(true) => self.confirm_yes(),
             Some(false) => self.confirm = None,
             None => {}
+        }
+    }
+
+    /// Opération arrêtée par un fichier utilisé ailleurs : par qui, et « Réessayer ».
+    fn draw_blocage(&mut self, ui: &mut Ui) {
+        let Some(b) = self.blocage.as_ref().filter(|_| self.confirm.is_none()) else { return };
+        let p = self.pal;
+        let nom = b.fichiers[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let titre = if b.fichiers.len() == 1 { tr!("Fichier utilisé") } else { tr!("Fichiers utilisés") };
+        let quoi = if b.fichiers.len() == 1 { tr!("« {nom} »", nom = nom) } else { tr!("« {nom} » et {n} autre|« {nom} » et {n} autres", nom = nom, n = b.fichiers.len() - 1) };
+        let mut reponse = None;
+        egui::Window::new(titre).id(egui::Id::new("blocage")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            ui.set_max_width(380.0);
+            ui.label(RichText::new(quoi).strong());
+            ui.add_space(6.0);
+            if b.programmes.is_empty() {
+                ui.label(tr!("Utilisé par un autre programme."));
+            } else {
+                ui.label(tr!("Utilisé par :"));
+                for nom in b.programmes.iter().take(6) {
+                    ui.label(format!("•  {nom}"));
+                }
+                if b.programmes.len() > 6 {
+                    ui.label("…");
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr!("Ferme-le, puis réessaie.")).color(p.muted));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new(tr!("Réessayer")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
+                    reponse = Some(true);
+                }
+                if ui.button(tr!("Laisser")).clicked() {
+                    reponse = Some(false);
+                }
+            });
+        });
+        if let Some(oui) = reponse {
+            let b = self.blocage.take();
+            if let (true, Some(b)) = (oui, b) {
+                self.ops.submit(b.reprise);
+            }
         }
     }
 

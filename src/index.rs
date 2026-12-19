@@ -8,6 +8,7 @@
 //! - sauvegardé sur disque : disponible dès le lancement, puis rafraîchi en arrière-plan.
 //! Everything lit le journal NTFS en direct, mais il faut un service administrateur ; ici l'index
 //! est reconstruit au démarrage puis toutes les 6 heures (les « Récents » en direct couvrent le reste).
+use crate::filtre::Filtre;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -25,6 +26,8 @@ struct Node {
     len: u16,
     /// `DIR` | `NOISY`
     flags: u8,
+    /// Taille approchée (voir `code_taille`) : un octet pris sur le remplissage, 16 octets par nœud.
+    taille: u8,
     parent: u32,
     /// Dernière modification, en minutes depuis 1970 (0 = inconnue). Sert aux « Récents partout ».
     mtime: u32,
@@ -33,6 +36,14 @@ struct Node {
 const DIR: u8 = 1;
 /// Dans une zone « bruyante » (AppData, Program Files, dossiers cachés…) : exclu des récents.
 const NOISY: u8 = 2;
+
+/// Taille non lue (index d'une version précédente, dossier).
+const INCONNUE: u8 = 255;
+
+/// Taille sur une échelle logarithmique : 5 crans par doublement (0 = fichier vide).
+fn code_taille(t: u64) -> u8 {
+    if t == 0 { 0 } else { ((t as f64).log2() * 5.0) as u8 + 1 }
+}
 
 impl Node {
     fn is_dir(&self) -> bool {
@@ -56,7 +67,7 @@ pub struct Hit {
 }
 
 impl Data {
-    fn push(&mut self, name: &str, is_dir: bool, parent: u32, mtime: u32) -> u32 {
+    fn push(&mut self, name: &str, is_dir: bool, parent: u32, mtime: u32, taille: u8) -> u32 {
         let off = self.lower.len() as u32;
         let low = name.to_lowercase();
         let len = low.len().min(u16::MAX as usize);
@@ -66,7 +77,7 @@ impl Data {
         self.lower.push_str(&low[..len]);
         self.lower.push('\u{0}'); // séparateur : une recherche ne déborde pas sur le nom suivant
         let flags = if is_dir { DIR } else { 0 } | if noisy { NOISY } else { 0 };
-        self.nodes.push(Node { off, len: len as u16, flags, parent, mtime });
+        self.nodes.push(Node { off, len: len as u16, flags, taille, parent, mtime });
         (self.nodes.len() - 1) as u32
     }
 
@@ -134,12 +145,17 @@ impl Data {
         p
     }
 
-    /// Les meilleurs résultats pour `query` (sous-chaîne, insensible à la casse).
+    /// Les meilleurs résultats pour `query` (sous-chaîne, insensible à la casse ; filtres et
+    /// jokers : voir `filtre.rs`).
     pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
-        let q = query.trim().to_lowercase();
-        if q.len() < 2 || self.nodes.is_empty() {
+        if query.trim().len() < 2 || self.nodes.is_empty() {
             return vec![];
         }
+        let f = Filtre::lire(query);
+        if !f.simple() {
+            return self.filtrer(&f, limit);
+        }
+        let q = f.texte;
         let finder = memchr::memmem::Finder::new(q.as_bytes());
         let hay = self.lower.as_bytes();
         let mut cands: Vec<(i32, u32)> = Vec::new();
@@ -198,17 +214,93 @@ impl Data {
             .collect()
     }
 
+    /// Ce que l'index sait dire d'un nœud face au filtre : non, oui, ou à vérifier sur le disque
+    /// (taille dans le même cran que la borne).
+    fn passe(&self, i: usize, f: &Filtre) -> Option<bool> {
+        let n = &self.nodes[i];
+        let mut sur = true;
+        if let Some((a, b)) = f.par_date() {
+            // (minutes ; 0 = inconnue)
+            if n.mtime == 0 || u64::from(n.mtime) < a / 60 || u64::from(n.mtime) > b / 60 {
+                return None;
+            }
+        }
+        if let Some((a, b)) = f.par_taille() {
+            let (ca, cb) = (code_taille(a), code_taille(b));
+            if n.is_dir() || n.taille != INCONNUE && (n.taille < ca || n.taille > cb) {
+                return None;
+            }
+            sur = n.taille != INCONNUE && n.taille > ca && n.taille < cb;
+        }
+        f.nom_convient(self.name(i as u32), n.is_dir()).then_some(sur)
+    }
+
+    /// Recherche avec filtres. Avec du texte, même classement que d'habitude ; sans texte, le plus
+    /// gros d'abord si on filtre par taille, sinon le plus récent (zones bruyantes à la fin).
+    fn filtrer(&self, f: &Filtre, limit: usize) -> Vec<Hit> {
+        use rayon::prelude::*;
+        let texte = f.texte.as_bytes();
+        let cle = |i: usize| {
+            let n = &self.nodes[i];
+            let rang = if texte.is_empty() {
+                if f.par_taille().is_some() && n.taille != INCONNUE { i64::from(n.taille) } else { i64::from(n.mtime) }
+            } else {
+                // (préfixe, début de mot, ailleurs ; noms courts d'abord)
+                let nom = self.name(i as u32).as_bytes();
+                let pos = memchr::memmem::find(nom, texte).unwrap_or(0);
+                let debut = pos > 0 && matches!(nom[pos - 1], b' ' | b'_' | b'-' | b'.');
+                (if pos == 0 { 1000 } else if debut { 400 } else { 0 }) - nom.len() as i64
+            };
+            (n.flags & NOISY == 0, rang, i as u32)
+        };
+        // Un morceau de nom à chercher : une passe sur le texte, puis les filtres sur ce qu'elle
+        // trouve. Sinon tous les nœuds, répartis sur les cœurs.
+        let cherche = if texte.is_empty() { f.morceau().as_bytes() } else { texte };
+        let mut cands: Vec<((bool, i64, u32), bool)> = if cherche.is_empty() {
+            (0..self.nodes.len()).into_par_iter().with_min_len(50_000).filter_map(|i| Some((cle(i), self.passe(i, f)?))).collect()
+        } else {
+            let mut v = Vec::new();
+            let mut dernier = usize::MAX;
+            for pos in memchr::memmem::find_iter(self.lower.as_bytes(), cherche) {
+                let i = self.nodes.partition_point(|n| n.off as usize <= pos) - 1;
+                if i != dernier {
+                    dernier = i;
+                    if let Some(sur) = self.passe(i, f) {
+                        v.push((cle(i), sur));
+                    }
+                }
+            }
+            v
+        };
+        const GARDES: usize = 600;
+        if cands.len() > GARDES {
+            cands.select_nth_unstable_by(GARDES, |a, b| b.0.cmp(&a.0));
+            cands.truncate(GARDES);
+        }
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let exact = |c: &((bool, i64, u32), bool)| {
+            c.1 || std::fs::metadata(self.path(c.0.2)).is_ok_and(|m| f.par_taille().is_none_or(|(a, b)| m.len() >= a && m.len() <= b))
+        };
+        cands
+            .into_iter()
+            .filter(exact)
+            .take(limit)
+            .map(|((_, _, i), _)| Hit { path: self.path(i), is_dir: self.nodes[i as usize].is_dir(), name: self.name(i).to_string() })
+            .collect()
+    }
+
     // ---- sauvegarde ----
     fn save(&self, file: &Path) -> std::io::Result<()> {
         use std::io::Write;
         let tmp = file.with_extension("tmp");
         let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        w.write_all(b"EXPLIDX2")?;
+        w.write_all(b"EXPLIDX3")?;
         w.write_all(&(self.nodes.len() as u32).to_le_bytes())?;
         for (i, n) in self.nodes.iter().enumerate() {
             w.write_all(&n.parent.to_le_bytes())?;
             w.write_all(&[n.is_dir() as u8])?;
             w.write_all(&n.mtime.to_le_bytes())?;
+            w.write_all(&[n.taille])?;
             let name = self.name(i as u32).as_bytes();
             w.write_all(&(name.len() as u16).to_le_bytes())?;
             w.write_all(name)?;
@@ -220,10 +312,11 @@ impl Data {
 
     fn load(file: &Path) -> Option<Data> {
         let b = std::fs::read(file).ok()?;
-        // v1 : sans date (lu quand même, les récents viendront au prochain parcours).
-        let v2 = match b.get(..8)? {
-            b"EXPLIDX2" => true,
-            b"EXPLIDX1" => false,
+        // v1 : sans date, v2 : sans taille (lus quand même, complétés au prochain parcours).
+        let version = match b.get(..8)? {
+            b"EXPLIDX3" => 3,
+            b"EXPLIDX2" => 2,
+            b"EXPLIDX1" => 1,
             _ => return None,
         };
         let n = u32::from_le_bytes(b.get(8..12)?.try_into().ok()?) as usize;
@@ -234,18 +327,24 @@ impl Data {
             let parent = u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?);
             let is_dir = *b.get(k + 4)? != 0;
             k += 5;
-            let mtime = if v2 {
+            let mtime = if version >= 2 {
                 k += 4;
                 u32::from_le_bytes(b.get(k - 4..k)?.try_into().ok()?)
             } else {
                 0
+            };
+            let taille = if version >= 3 {
+                k += 1;
+                *b.get(k - 1)?
+            } else {
+                INCONNUE
             };
             let len = u16::from_le_bytes(b.get(k..k + 2)?.try_into().ok()?) as usize;
             let name = std::str::from_utf8(b.get(k + 2..k + 2 + len)?).ok()?;
             if parent != NONE && parent as usize >= d.nodes.len() {
                 return None; // fichier abîmé
             }
-            d.push(name, is_dir, parent, mtime);
+            d.push(name, is_dir, parent, mtime, taille);
             k += 2 + len;
         }
         d.built = std::fs::metadata(file).and_then(|m| m.modified()).ok();
@@ -325,15 +424,15 @@ fn scan_all(hint_nodes: usize, hint_text: usize) -> Data {
             continue;
         }
         let label = drive.label.clone(); // « C: »
-        let root = d.push(&label, true, NONE, 0);
+        let root = d.push(&label, true, NONE, 0, INCONNUE);
         let mut stack: Vec<(PathBuf, u32)> = vec![(drive.root.clone(), root)];
         while let Some((dir, id)) = stack.pop() {
-            for (name, is_dir, mtime) in list_names(&dir) {
+            for (name, is_dir, mtime, taille) in list_names(&dir) {
                 // Système, corbeilles, git et builds : pas indexés (voir fsx::is_system_dir / is_build_dir).
                 if is_dir && { let low = name.to_lowercase(); crate::fsx::is_system_dir(&low) || crate::fsx::is_build_dir(&low) } {
                     continue;
                 }
-                let child = d.push(&name, is_dir, id, mtime);
+                let child = d.push(&name, is_dir, id, mtime, taille);
                 if is_dir {
                     stack.push((dir.join(&name), child));
                 }
@@ -372,16 +471,16 @@ fn is_fixed(_root: &Path) -> bool {
     true
 }
 
-/// Noms d'un dossier (sans suivre les liens/jonctions), avec leur date en minutes.
+/// Noms d'un dossier (sans suivre les liens/jonctions), avec leur date en minutes et leur taille.
 #[cfg(windows)]
-fn list_names(dir: &Path) -> Vec<(String, bool, u32)> {
+fn list_names(dir: &Path) -> Vec<(String, bool, u32, u8)> {
     let mut out = Vec::new();
     crate::fsx::for_each_entry(dir, |e| {
         if !e.is_link {
             let name = String::from_utf16_lossy(e.name);
             // les coffres ne sont jamais indexés (recherche globale, « Aller à »)
             if e.is_dir || !crate::coffre::est_coffre(Path::new(&name)) {
-                out.push((name, e.is_dir, filetime_minutes(e.write_time)));
+                out.push((name, e.is_dir, filetime_minutes(e.write_time), if e.is_dir { INCONNUE } else { code_taille(e.size) }));
             }
         }
     });
@@ -389,9 +488,9 @@ fn list_names(dir: &Path) -> Vec<(String, bool, u32)> {
 }
 
 #[cfg(not(windows))]
-fn list_names(dir: &Path) -> Vec<(String, bool, u32)> {
+fn list_names(dir: &Path) -> Vec<(String, bool, u32, u8)> {
     std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir(), 0)).collect())
+        .map(|rd| rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir(), 0, INCONNUE)).collect())
         .unwrap_or_default()
 }
 
@@ -404,11 +503,11 @@ fn filetime_minutes(ft: u64) -> u32 {
 #[cfg(test)]
 pub fn scan_dir_for_test(root: &Path) -> Data {
     let mut d = Data::default();
-    let r = d.push(root.to_string_lossy().trim_end_matches('\\'), true, NONE, 0);
+    let r = d.push(root.to_string_lossy().trim_end_matches('\\'), true, NONE, 0, INCONNUE);
     let mut stack = vec![(root.to_path_buf(), r)];
     while let Some((dir, id)) = stack.pop() {
-        for (name, is_dir, mtime) in list_names(&dir) {
-            let c = d.push(&name, is_dir, id, mtime);
+        for (name, is_dir, mtime, taille) in list_names(&dir) {
+            let c = d.push(&name, is_dir, id, mtime, taille);
             if is_dir {
                 stack.push((dir.join(&name), c));
             }

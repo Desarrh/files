@@ -189,16 +189,45 @@ fn index_recherche_et_sauvegarde() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+#[test]
+fn index_filtres() {
+    let d = tmpdir("index-filtres");
+    let sous = d.join("Photos");
+    std::fs::create_dir_all(&sous).unwrap();
+    std::fs::write(sous.join("plage.png"), vec![0u8; 3000]).unwrap();
+    std::fs::write(sous.join("plage.txt"), b"x").unwrap();
+    std::fs::write(d.join("gros.bin"), vec![0u8; 100_000]).unwrap();
+    std::fs::write(d.join("limite.bin"), vec![0u8; 99_000]).unwrap(); // même cran que 100 000
+    set_age(&d.join("gros.bin"), 60 * 24 * 10);
+    let f = d.join("index.bin");
+    let ix = crate::index::roundtrip(&crate::index::scan_dir_for_test(&d), &f).expect("relecture");
+    let noms = |q: &str| ix.search(q, 10).into_iter().map(|h| h.name).collect::<Vec<_>>();
+    assert_eq!(noms("plage type:image"), ["plage.png"]);
+    assert_eq!(noms("*.bin"), ["limite.bin", "gros.bin"], "plus récent d'abord");
+    assert_eq!(noms("*.bin dm:7d"), ["limite.bin"]);
+    assert_eq!(noms("size:>=100000"), ["gros.bin"], "la borne est vérifiée sur le disque");
+    assert_eq!(noms("ext:bin size:<99001"), ["limite.bin"]);
+    assert_eq!(noms("type:dossier pho"), ["photos"]);
+    assert!(noms("size:abc").is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// `cargo test --release bench_index -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn bench_index() {
     let (d, t) = crate::index::full_scan_for_test();
     println!("index de tous les disques fixes : {} éléments en {t:?}", d.len());
-    for q in ["readme", "zz", ".rs"] {
-        let t0 = std::time::Instant::now();
-        let hits = d.search(q, 40);
-        println!("  recherche « {q} » : {} résultats en {:?} (ex. {:?})", hits.len(), t0.elapsed(), hits.first().map(|h| h.path.display().to_string()));
+    for q in ["readme", "zz", ".rs", "read ext:md", "ext:rs", "*.psd", "rap*.p??", "type:image dm:7d", "size:>1gb", "type:code size:10kb..20kb", "dm:today"] {
+        let mut temps: Vec<std::time::Duration> = (0..9)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                std::hint::black_box(d.search(q, 40));
+                t0.elapsed()
+            })
+            .collect();
+        temps.sort();
+        println!("  recherche « {q} » : {} résultats, médiane {:?}, pire {:?}", d.search(q, 40).len(), temps[4], temps[8]);
     }
     println!("  mémoire de l'index ≈ {} Mo", d.mem_bytes() / 1_000_000);
 }

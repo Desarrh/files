@@ -1,4 +1,5 @@
 //! État de l'application et logique (sans dessin).
+use crate::filtre::{Element, Filtre};
 use crate::fsx::{self, Entry};
 use crate::git::{self, DiffLine};
 use crate::ops::{Op, OpEvent, Ops};
@@ -477,6 +478,8 @@ pub struct App {
     pub drives: Vec<fsx::Drive>,
     drives_at: Instant,
     pub confirm: Option<Confirm>,
+    /// Opération arrêtée par un fichier utilisé : qui l'utilise, et « Réessayer ».
+    pub blocage: Option<Box<crate::bloque::Blocage>>,
     pub actions: Vec<Action>,
     /// Début du fichier texte affiché en aperçu (chemin, date, texte), lu sur un thread.
     pub preview_cache: Option<(PathBuf, Option<SystemTime>, Option<Arc<str>>)>,
@@ -830,6 +833,7 @@ impl App {
             drives: Vec::new(),
             drives_at: Instant::now(),
             confirm: None,
+            blocage: None,
             actions: vec![],
             preview_cache: None,
             preview_pending: None,
@@ -1162,18 +1166,25 @@ impl App {
         }
         tab.view_dirty = false;
         let searching = tab.search.is_some();
-        let needle = tab.filter.trim().to_lowercase();
+        let filtre = Filtre::lire(&tab.filter);
+        let needle = filtre.texte.as_str();
         let src = tab.source();
         let mut scored: Vec<(usize, i32)> = src
             .iter()
             .enumerate()
             .filter(|(_, e)| show_hidden || !e.hidden)
             .filter_map(|(i, e)| {
-                if searching || needle.is_empty() {
-                    Some((i, 0))
-                } else {
-                    socle::fuzzy::score(&e.name, &needle).map(|s| (i, s))
+                if searching {
+                    return Some((i, 0));
                 }
+                if !filtre.simple() {
+                    let taille = if e.is_dir { dir_sizes.get(&e.path).copied() } else { Some(e.size) };
+                    let date = date_of(dates, e).map(crate::filtre::secondes);
+                    if !filtre.convient(&Element { nom: &e.lower, dossier: e.is_dir, taille, date }) {
+                        return None;
+                    }
+                }
+                if needle.is_empty() { Some((i, 0)) } else { socle::fuzzy::score(&e.name, needle).map(|s| (i, s)) }
             })
             .collect();
         let by_score = !needle.is_empty() && !searching;
@@ -1490,7 +1501,7 @@ impl App {
         while let Ok(ev) = self.ops.rx.try_recv() {
             match ev {
                 OpEvent::Progress { label, done, total, current } => self.progress = Some((label, done, total, current)),
-                OpEvent::Finished { label, errors, touched, undo, moved } => {
+                OpEvent::Finished { label, errors, touched, undo, moved, blocage } => {
                     self.progress = None;
                     self.follow_moves(&moved);
                     if let Some(d) = self.doublons.as_mut() {
@@ -1507,6 +1518,9 @@ impl App {
                         }
                     }
                     self.sizes_for = None; // recalculer les tailles affichées
+                    if blocage.is_some() {
+                        self.blocage = blocage;
+                    }
                     if errors.is_empty() {
                         self.toast(tr!("{label} terminée", label = label), false);
                     } else {
@@ -1811,9 +1825,9 @@ impl App {
         if let Some(s) = tab.search.take() {
             s.cancel.store(true, Ordering::Relaxed);
         }
-        let needle = tab.filter.trim().to_lowercase();
+        let filtre = Arc::new(Filtre::lire(&tab.filter));
         tab.view_dirty = true;
-        if !tab.recursive || needle.is_empty() {
+        if !tab.recursive || filtre.vide() {
             return;
         }
         let generation = tab.generation.wrapping_add(1_000_000 + tab.search.as_ref().map(|s| s.generation).unwrap_or(0));
@@ -1865,7 +1879,7 @@ impl App {
                 })
             };
             walker.run(|| {
-                let (etx, cancel, found, needle) = (etx.clone(), cancel.clone(), found.clone(), needle.clone());
+                let (etx, cancel, found, filtre) = (etx.clone(), cancel.clone(), found.clone(), filtre.clone());
                 Box::new(move |res| {
                     use ignore::WalkState;
                     if cancel.load(Ordering::Relaxed) || found.load(Ordering::Relaxed) > 20_000 {
@@ -1875,10 +1889,15 @@ impl App {
                     if de.depth() == 0 {
                         return WalkState::Continue;
                     }
-                    if de.file_name().to_string_lossy().to_lowercase().contains(&needle) {
+                    let nom = de.file_name().to_string_lossy().to_lowercase();
+                    let dossier = de.file_type().is_some_and(|t| t.is_dir());
+                    if nom.contains(&filtre.texte) && filtre.nom_convient(&nom, dossier) {
                         if let Ok(meta) = de.metadata() {
-                            found.fetch_add(1, Ordering::Relaxed);
-                            let _ = etx.send(Entry::from_meta(de.path().to_path_buf(), &meta));
+                            let el = Element { nom: &nom, dossier, taille: (!dossier).then(|| meta.len()), date: meta.modified().ok().map(crate::filtre::secondes) };
+                            if filtre.convient(&el) {
+                                found.fetch_add(1, Ordering::Relaxed);
+                                let _ = etx.send(Entry::from_meta(de.path().to_path_buf(), &meta));
+                            }
                         }
                     }
                     WalkState::Continue
@@ -1887,6 +1906,14 @@ impl App {
             drop(etx);
             let _ = collector.join();
         });
+    }
+
+    /// Listes à jour même si rien n'a été dessiné depuis (fenêtre réduite) : pour l'API.
+    pub fn rattraper(&mut self) {
+        self.process_loads();
+        for i in 0..self.tabs.len() {
+            self.recompute_view(i);
+        }
     }
 
     /// Appelé à chaque image, avant le dessin.
@@ -1966,8 +1993,9 @@ impl App {
         }
         // Taille des dossiers du dossier affiché (en arrière-plan) ; la carte de l'espace en a besoin aussi.
         if self.s.folder_sizes || (self.s.space_map && !self.s.dev) {
-            if self.sizes.poll() && self.s.sort == Sort::Size {
-                for t in &mut self.tabs {
+            if self.sizes.poll() {
+                let tri = self.s.sort == Sort::Size;
+                for t in self.tabs.iter_mut().filter(|t| tri || t.filter.contains(':')) {
                     t.view_dirty = true;
                 }
             }
@@ -1982,7 +2010,7 @@ impl App {
         // Date des dossiers = contenu le plus récent (en arrière-plan, à chaque visite).
         if self.dates.poll() {
             for i in 0..self.tabs.len() {
-                if self.sort_for(&self.tabs[i].path).0 == Sort::Modified {
+                if self.sort_for(&self.tabs[i].path).0 == Sort::Modified || self.tabs[i].filter.contains(':') {
                     self.tabs[i].view_dirty = true;
                 }
             }
@@ -2062,6 +2090,13 @@ impl App {
         let ctx = self.ctx.clone();
         // Fenêtres modales : elles gèrent leurs propres touches.
         if self.goto.is_some() || self.batch.is_some() || self.palette.is_open() || self.show_help || self.saisie_raccourci() {
+            return;
+        }
+        // Question posée : Échap la ferme, les raccourcis n'agissent pas derrière elle.
+        if self.blocage.is_some() && self.confirm.is_none() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.blocage = None;
+            }
             return;
         }
         // Vue « Doublons » : les raccourcis agiraient sur la liste qu'elle cache (Suppr…).
@@ -2353,7 +2388,7 @@ impl App {
             self.toast(tr!("Impossible d’ouvrir : {e}", e = e), true);
         }
     }
-    fn apply(&mut self, a: Action) {
+    pub(crate) fn apply(&mut self, a: Action) {
         match a {
             Action::Navigate(p) => {
                 if p.is_dir() || crate::recents::is_recents(&p) {
@@ -2552,6 +2587,8 @@ impl App {
                         self.recompute_view(self.active);
                         self.apply(Action::Select { path: target, ctrl: false, shift: false });
                     }
+                    // utilisé ailleurs : la file d'opérations réessaie, puis dit par qui
+                    Err(e) if crate::bloque::est_occupe(&e) || e.raw_os_error() == Some(5) => self.ops.submit(Op::Rename(vec![(r.path, target)])),
                     Err(e) => self.toast(tr!("Renommage impossible : {e}", e = e), true),
                 }
             }

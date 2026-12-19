@@ -5,12 +5,15 @@
 pub const MIN_W: f32 = 640.0;
 pub const MIN_H: f32 = 480.0;
 
+mod api;
 mod app;
+mod bloque;
 mod bursts;
 mod coffre;
 mod coffre_ui;
 mod commands;
 mod extras;
+mod filtre;
 mod fsx;
 mod git;
 mod index;
@@ -67,6 +70,8 @@ enum UserEvent {
     RepaintAt(Instant),
     /// Copper demande la fermeture, pour mettre Files à jour.
     Quitter,
+    /// Demande d'un agent (`--api`) : tube de réponse, JSON.
+    Api(String, String),
 }
 
 struct Runner {
@@ -306,8 +311,12 @@ impl ApplicationHandler<UserEvent> for Runner {
             }
             // Une 2ᵉ instance transmet son dossier par le tube du socle (< 1 ms, 0 % CPU au repos).
             if let Some(inst) = self.instance.take() {
-                let (tx, ctx, hwnd) = (app.inbox_tx.clone(), self.ctx.clone(), app.hwnd);
+                let (tx, ctx, hwnd, proxy) = (app.inbox_tx.clone(), self.ctx.clone(), app.hwnd, self.proxy.clone());
                 inst.listen(move |args| {
+                    if let Some((tube, json)) = api::recue(&args) {
+                        let _ = proxy.send_event(UserEvent::Api(tube, json));
+                        return;
+                    }
                     let _ = tx.send(args.into_iter().next().unwrap_or_default());
                     // Réduite, la fenêtre ne se dessine plus, donc ne traite rien : « Afficher dans
                     // le dossier » attendrait 20 s qu'elle s'inscrive pour ce dossier (issue #2).
@@ -348,12 +357,24 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
-        let UserEvent::RepaintAt(t) = ev else {
-            // (une copie vient de commencer : on reste, Copper remet sa mise à jour à plus tard)
-            if !occupe::en_cours() {
-                el.exit();
+        let t = match ev {
+            UserEvent::RepaintAt(t) => t,
+            UserEvent::Quitter => {
+                // (une copie vient de commencer : on reste, Copper remet sa mise à jour à plus tard)
+                if !occupe::en_cours() {
+                    el.exit();
+                }
+                return;
             }
-            return;
+            UserEvent::Api(tube, json) => {
+                if let Some(app) = self.app.as_mut() {
+                    api::repondre(tube, app.api(&json));
+                    if app.bring_front {
+                        winx::restore_no_activate(app.hwnd);
+                    }
+                }
+                Instant::now()
+            }
         };
         if t <= Instant::now() {
             if let Some(g) = &self.gfx {
@@ -395,6 +416,12 @@ fn window_icon() -> Option<winit::window::Icon> {
 }
 
 fn main() {
+    // Interface pour agents : répond puis s'arrête, sans toucher à rien d'autre.
+    let args = socle::update::arguments();
+    if let Some(i) = args.iter().position(|a| a == "--api") {
+        let app = if socle::testmode::enabled() { "FilesTest" } else { app::APP };
+        std::process::exit(api::client(app, args.get(i + 1).map(String::as_str)));
+    }
     // Journal de plantage (%APPDATA%\Files\crash.log) et nettoyage d'une mise à jour.
     if socle::testmode::enabled() {
         socle::testmode::low_priority();

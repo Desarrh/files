@@ -11,6 +11,8 @@ use std::time::SystemTime;
 pub enum Op {
     Copy { srcs: Vec<PathBuf>, dst: PathBuf },
     Move { srcs: Vec<PathBuf>, dst: PathBuf },
+    /// Reprise d'une copie : ces fichiers-là, à ces places-là (source, destination).
+    CopyTo(Vec<(PathBuf, PathBuf)>),
     Trash(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
     /// Doublons choisis : revérifiés, puis Corbeille seulement.
@@ -54,7 +56,7 @@ impl Op {
     /// Nom de l'opération (barre de progression, toast de fin), dans la langue du moment.
     fn label(&self) -> &'static str {
         match self {
-            Op::Copy { .. } => tr!("Copie"),
+            Op::Copy { .. } | Op::CopyTo(_) => tr!("Copie"),
             Op::Move { .. } => tr!("Déplacement"),
             Op::Trash(_) | Op::Doublons(_) => tr!("Mise à la corbeille"),
             Op::Delete(_) => tr!("Suppression"),
@@ -70,7 +72,7 @@ impl Op {
 pub enum OpEvent {
     Progress { label: &'static str, done: usize, total: usize, current: String },
     /// `moved` : (avant, après) des éléments renommés ou déplacés (couleurs et épingles les suivent).
-    Finished { label: &'static str, errors: Vec<String>, touched: Vec<PathBuf>, undo: Option<Undo>, moved: Vec<(PathBuf, PathBuf)> },
+    Finished { label: &'static str, errors: Vec<String>, touched: Vec<PathBuf>, undo: Option<Undo>, moved: Vec<(PathBuf, PathBuf)>, blocage: Option<Box<crate::bloque::Blocage>> },
 }
 
 pub struct Ops {
@@ -112,6 +114,10 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
     let mut touched = Vec::new();
     let mut undo = None;
     let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Éléments arrêtés par un autre programme, et ce qu'il faudra refaire une fois libérés.
+    let mut bloques: Vec<PathBuf> = Vec::new();
+    let mut sur = false; // (Windows l'a dit ; sinon, seulement si un programme est trouvé)
+    let mut reprise: Option<Op> = None;
     let progress = |done: usize, total: usize, cur: &Path| {
         let _ = ev.send(OpEvent::Progress { label, done, total, current: name_of(cur) });
         ctx.request_repaint();
@@ -124,6 +130,7 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
         Op::Copy { srcs, dst } => {
             let total = srcs.len();
             let mut created = Vec::new();
+            let mut rates = Vec::new();
             for (i, s) in srcs.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     errors.push(tr!("Annulé").into());
@@ -136,16 +143,57 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
                     continue;
                 }
                 let target = unique_name(&dst, &name);
-                match copy_any(s, &target, cancel) {
+                let avant = rates.len();
+                match copy_any(s, &target, cancel, &mut rates) {
                     Ok(()) => {
-                        touched.push(target.clone());
-                        created.push(target);
+                        for (f, _) in &rates[avant..] {
+                            errors.push(tr!("{name} : utilisé par un autre programme", name = name_of(f)));
+                        }
+                        if target.exists() {
+                            touched.push(target.clone());
+                            created.push(target);
+                        }
                     }
                     Err(e) => errors.push(tr!("{name} : {e}", name = name, e = e)),
                 }
             }
             if !created.is_empty() {
                 undo = Some(Undo::Created(created));
+            }
+            if !rates.is_empty() {
+                (bloques, sur) = (rates.iter().map(|r| r.0.clone()).collect(), true);
+                reprise = Some(Op::CopyTo(rates));
+            }
+        }
+        Op::CopyTo(paires) => {
+            let total = paires.len();
+            let (mut created, mut rates) = (Vec::new(), Vec::new());
+            for (i, (s, target)) in paires.iter().enumerate() {
+                progress(i, total, s);
+                let name = name_of(s);
+                if target.exists() {
+                    errors.push(tr!("{name} existe déjà", name = name));
+                    continue;
+                }
+                match std::fs::copy(s, target) {
+                    Ok(_) => {
+                        touched.push(target.clone());
+                        created.push(target.clone());
+                    }
+                    Err(e) => {
+                        if crate::bloque::est_occupe(&e) {
+                            rates.push((s.clone(), target.clone()));
+                        }
+                        errors.push(tr!("{name} : {e}", name = name, e = e));
+                    }
+                }
+            }
+            if !created.is_empty() {
+                undo = Some(Undo::Created(created));
+            }
+            if !rates.is_empty() {
+                (bloques, sur) = (rates.iter().map(|r| r.0.clone()).collect(), true);
+                reprise = Some(Op::CopyTo(rates));
             }
         }
         Op::Move { srcs, dst } => {
@@ -168,13 +216,21 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
                         touched.push(s.clone());
                         moved.push((s.clone(), target));
                     }
-                    Err(e) => errors.push(tr!("{name} : {e}", name = name, e = e)),
+                    Err(e) => {
+                        // (copié ailleurs mais original impossible à retirer : rien à reprendre)
+                        if s.exists() && !target.exists() {
+                            sur |= crate::bloque::est_occupe(&e);
+                            bloques.push(s.clone());
+                        }
+                        errors.push(tr!("{name} : {e}", name = name, e = e));
+                    }
                 }
             }
             if !moved.is_empty() {
                 moved_pairs.extend(moved.iter().cloned());
                 undo = Some(Undo::Moved(moved));
             }
+            reprise = Some(Op::Move { srcs: bloques.clone(), dst });
         }
         Op::MoveBack(pairs) => {
             // (to → from), en deux temps : l'annulation d'un renommage « décalé » (b→a, c→b) marche.
@@ -186,6 +242,12 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
         }
         Op::Rename(pairs) => {
             let (done, errs) = move_batch(&pairs, cancel, &progress);
+            if !errs.is_empty() {
+                let faits: std::collections::HashSet<&PathBuf> = done.iter().map(|d| &d.0).collect();
+                let reste: Vec<(PathBuf, PathBuf)> = pairs.iter().filter(|p| !faits.contains(&p.0) && p.0.exists()).cloned().collect();
+                bloques = reste.iter().map(|p| p.0.clone()).collect();
+                reprise = Some(Op::Rename(reste));
+            }
             errors.extend(errs);
             touched.extend(done.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
             moved_pairs.extend(done.iter().cloned());
@@ -198,7 +260,16 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
             let at = SystemTime::now();
             match trash::delete_all(&paths) {
                 Ok(()) => undo = Some(Undo::Trashed { paths: paths.clone(), at }),
-                Err(e) => errors.push(e.to_string()),
+                Err(e) => {
+                    errors.push(e.to_string());
+                    // ce qui est parti reste annulable ; le reste pourra être repris
+                    let (reste, partis): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.symlink_metadata().is_ok());
+                    if !partis.is_empty() {
+                        undo = Some(Undo::Trashed { paths: partis, at });
+                    }
+                    bloques = reste.clone();
+                    reprise = Some(Op::Trash(reste));
+                }
             }
             touched = paths;
         }
@@ -266,9 +337,12 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
                 progress(i, total, p);
                 let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
                 if let Err(e) = r {
+                    sur |= crate::bloque::est_occupe(&e);
+                    bloques.push(p.clone());
                     errors.push(tr!("{name} : {e}", name = p.display(), e = e));
                 }
             }
+            reprise = Some(Op::Delete(bloques.clone()));
             touched = paths;
         }
         Op::Zip { srcs, dst } => {
@@ -280,6 +354,10 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
                 Err(e) => {
                     let _ = std::fs::remove_file(&dst);
                     errors.push(e.to_string());
+                    if crate::bloque::est_occupe(&e) {
+                        (bloques, sur) = (srcs.clone(), true);
+                        reprise = Some(Op::Zip { srcs, dst });
+                    }
                 }
             }
         }
@@ -297,7 +375,11 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
             }
         }
     }
-    let _ = ev.send(OpEvent::Finished { label, errors, touched, undo, moved: moved_pairs });
+    let blocage = reprise.filter(|_| !errors.is_empty() && !bloques.is_empty()).and_then(|reprise| {
+        let programmes = crate::bloque::programmes(&bloques);
+        (sur || !programmes.is_empty()).then(|| Box::new(crate::bloque::Blocage { fichiers: bloques, programmes, reprise }))
+    });
+    let _ = ev.send(OpEvent::Finished { label, errors, touched, undo, moved: moved_pairs, blocage });
 }
 
 /// Déplace ou renomme plusieurs chemins (source → destination) en deux temps : chaque source
@@ -348,11 +430,26 @@ pub fn move_batch(
 }
 
 fn move_any(src: &Path, dst: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
-    // Même disque : renommage instantané. Sinon copie puis suppression.
-    std::fs::rename(src, dst).or_else(|_| {
-        copy_any(src, dst, cancel)?;
-        if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) }
-    })
+    // Même disque : renommage instantané. Autre disque : copie puis suppression. Toute autre erreur
+    // (fichier utilisé…) s'arrête là : copier laisserait l'élément en double.
+    match std::fs::rename(src, dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        r => return r,
+    }
+    let dossier = src.is_dir();
+    let retirer = |p: &Path| if dossier { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+    let mut rates = Vec::new();
+    let copie = copy_any(src, dst, cancel, &mut rates);
+    if !rates.is_empty() {
+        let _ = retirer(dst); // (copie incomplète, faite ici ; l'original est intact)
+        return Err(std::io::Error::from_raw_os_error(32));
+    }
+    copie?;
+    let r = retirer(src);
+    if r.is_err() && !dossier {
+        let _ = std::fs::remove_file(dst); // original toujours là : pas de double
+    }
+    r
 }
 
 /// Taille décompressée maximale acceptée pour une archive (au-delà : bombe de décompression ou
@@ -442,12 +539,22 @@ fn free_space(p: &Path) -> Option<u64> {
 /// Copie un fichier ou un dossier. L'élément choisi est suivi s'il s'agit d'un lien, mais à
 /// l'intérieur d'un dossier les liens et jonctions sont ignorés (sinon boucles, comme
 /// « Application Data » dans un profil, ou copie d'une cible énorme).
-fn copy_any(src: &Path, dst: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
+/// Un fichier utilisé par un autre programme n'arrête pas la copie : il va dans `rates`.
+fn copy_any(src: &Path, dst: &Path, cancel: &AtomicBool, rates: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
     let meta = std::fs::metadata(src)?;
-    if meta.is_dir() { copy_dir(src, dst, cancel) } else { std::fs::copy(src, dst).map(|_| ()) }
+    if meta.is_dir() { copy_dir(src, dst, cancel, rates) } else { copy_file(src, dst, rates) }
 }
 
-fn copy_dir(src: &Path, dst: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
+fn copy_file(src: &Path, dst: &Path, rates: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
+    // Sous Windows, std::fs::copy utilise CopyFileExW (rapide, garde les attributs).
+    match std::fs::copy(src, dst) {
+        Err(e) if crate::bloque::est_occupe(&e) => rates.push((src.to_path_buf(), dst.to_path_buf())),
+        r => return r.map(|_| ()),
+    }
+    Ok(())
+}
+
+fn copy_dir(src: &Path, dst: &Path, cancel: &AtomicBool, rates: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)? {
         if cancel.load(Ordering::Relaxed) {
@@ -459,10 +566,9 @@ fn copy_dir(src: &Path, dst: &Path, cancel: &AtomicBool) -> std::io::Result<()> 
         if ft.is_symlink() {
             continue;
         } else if ft.is_dir() {
-            copy_dir(&e.path(), &to, cancel)?;
+            copy_dir(&e.path(), &to, cancel, rates)?;
         } else {
-            // Sous Windows, std::fs::copy utilise CopyFileExW (rapide, garde les attributs).
-            std::fs::copy(e.path(), &to)?;
+            copy_file(&e.path(), &to, rates)?;
         }
     }
     Ok(())

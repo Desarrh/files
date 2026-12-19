@@ -63,7 +63,10 @@ Profil release : `lto = "thin"`, `codegen-units = 4`, `strip = true`. En dev, d�
 | `src/ops.rs` | File d'opérations (copie, déplacement, corbeille, zip, conversion) avec annulation |
 | `src/sizes.rs` | Taille des dossiers en parallèle (rayon + `fsx::for_each_entry`), cache des sous-dossiers réutilisé par les calculs suivants |
 | `src/spacemap.rs` | Carte de l'espace disque (E3) : arbre lu sur un thread, disposition « en carrés », dessin et clics |
-| `src/index.rs` | Index global des noms de fichiers (Ctrl+P) avec date de modification, sauvegardé sur disque (`EXPLIDX2`) |
+| `src/index.rs` | Index global des noms de fichiers (Ctrl+P) avec date de modification et taille approchée (un octet logarithmique pris sur le remplissage du nœud : 0 octet de plus ; la borne exacte est vérifiée sur le disque), sauvegardé sur disque (`EXPLIDX3`, v1 et v2 relues) |
+| `src/filtre.rs` | Recherche à filtres (`type:` `ext:` `size:` `dm:`, jokers), commune au filtre du dossier, à la recherche récursive, à Ctrl+P et à l'API |
+| `src/api.rs` | Interface JSON pour agents (`Files.exe --api`, mode d'emploi `docs/API.md`) : la demande passe par le tube d'instance, la réponse par un tube à usage unique créé par le client (`\\.\pipe\Files-api-<128 bits>`, seul nom accepté) ; traitée dans `user_event`, donc aussi fenêtre réduite ; lecture, `open`, `reveal`, jamais d'écriture ; coffres traités comme absents |
+| `src/bloque.rs` | Programmes qui utilisent un fichier (Restart Manager, sans admin), appelé par `ops.rs` quand une opération échoue ; ne ferme rien |
 | `src/recents.rs` | Récents partout (E2) : onglet virtuel `::Récents`, surveillance en direct des disques fixes, filtres de bruit |
 | `src/bursts.rs` | Rafales d'agent (E1) : regroupement des changements d'un dépôt en passes, instantanés avant/après |
 | `src/git.rs` | Statut, diff, commit, push, restauration ; instantanés des passes (index temporaire + `write-tree`) |

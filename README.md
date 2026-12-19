@@ -89,6 +89,10 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - Dual pane (<kbd>F3</kbd>), <kbd>F6</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> copy / move to the other pane
 - Go to (<kbd>Ctrl</kbd>+<kbd>P</kbd>): fuzzy search over your frequent/recent folders **and every file on your drives**
 - Fuzzy filter in the current folder (with history autocomplete), or recursive search that respects `.gitignore`
+- **Search filters**, in the folder filter, the recursive search and <kbd>Ctrl</kbd>+<kbd>P</kbd>, mixed freely with text:
+  `type:image` (also `folder`, `video`, `audio`, `document`, `archive`, `code`, `app`), `ext:png,jpg`, `size:>10mb`
+  (`<500kb`, `1gb..5gb`), `dm:7d` (modified in the last 7 days; `24h`, `today`, `2026-12`, `<2026-01-01`, `>30d` for older),
+  and wildcards on the whole name: `report*.pdf`, `img_????.png`
 - Address bar autocomplete (sub-folders and frequent folders); command palette <kbd>Ctrl</kbd>+<kbd>K</kbd> with every action
 - **Recent files everywhere**: a *Recent* tab listing the 300 files modified last on all your fixed drives
   (exports, captures, downloads), live. Skips AppData, ProgramData, Program Files, Steam libraries, temp, hidden
@@ -114,6 +118,8 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - Rename (<kbd>F2</kbd>, extension preserved), **batch rename** (pattern `{nom} {n:3} {ext} {date}`, find/replace, regex, conflict preview)
 - **Undo** (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, last 100 steps) for copy, move, rename and batch rename, new folder or file,
   recycle bin, zip, unzip, conversions
+- **File in use?** When something can't be copied, moved, renamed or deleted because another program has it open, Files
+  names that program and offers to try again (only what is left). It never closes a program
 - Background queue with progress and cancel; zip / unzip (safe paths only, size checked against free space)
 - Files dropped from another app follow Windows' rule: moved on the same drive, copied to another drive;
   hold <kbd>Shift</kbd> to move, <kbd>Ctrl</kbd> to copy
@@ -189,6 +195,9 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   returns in 20–30 ms when the folder is already shown, ~100 ms when another folder is, ~190 ms when the explorer
   isn't running (measured on Windows 11).
   Not redirected: an app that runs `explorer.exe <path>` (or `explorer /select,…`) itself still gets Windows Explorer.
+- **For AI agents**: `Files.exe --api '{"cmd":"state"}'` returns the open folders and selected files as JSON; it can also
+  search the index, open a folder or show a file. It can't write, move or delete, and never sees the vault:
+  [docs/API.md](docs/API.md)
 - Single window: launching it again opens a tab in the existing window (named pipe, < 1 ms, no polling)
 - **Duplicate finder** (right-click a folder or a drive, or from the disk space map): same size, then start and end, then
   full SHA-256. Runs in the background at low priority, results appear as they come. Hard links, junctions, online-only
@@ -244,7 +253,10 @@ Shared code (theme, icons, widgets, image decoders, settings, single instance, s
 | `src/commands.rs` | Command palette (<kbd>Ctrl</kbd>+<kbd>K</kbd>) and shortcut help |
 | `src/sizes.rs` | Parallel folder sizes |
 | `src/spacemap.rs` | Disk-space map (squarified treemap) |
-| `src/index.rs` | Global file-name index (with modification dates) |
+| `src/index.rs` | Global file-name index (with modification dates and rounded sizes) |
+| `src/filtre.rs` | Search filters (`type:` `ext:` `size:` `dm:`, wildcards) |
+| `src/api.rs` | JSON interface for AI agents (`--api`) |
+| `src/bloque.rs` | Which programs are using a file (Restart Manager) |
 | `src/recents.rs` | Recent files on all drives |
 | `src/bursts.rs` | Agent passes (grouping, snapshots) |
 | `src/thumbs.rs` | Thumbnails (socle decoders + disk cache, Windows thumbnail provider) |
