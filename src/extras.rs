@@ -171,7 +171,7 @@ impl App {
                             icons::paint(ui.painter(), ir, Icon::Folder, p.accent);
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut g.query)
-                                    .hint_text(tr!("Aller à un dossier… (tape quelques lettres)"))
+                                    .hint_text(tr!("Dossier ou fichier"))
                                     .frame(Frame::NONE)
                                     .font(FontId::proportional(17.0))
                                     .desired_width(f32::INFINITY),
@@ -214,18 +214,14 @@ impl App {
                         }
                         ui.add_space(4.0);
                         let idx_info = match (&self.index, indexed, scanning) {
-                            (None, _, _) => tr!("index global désactivé (menu ⋯)").to_string(),
-                            (Some(_), 0, true) => tr!("index des disques en construction…").to_string(),
+                            (None, _, _) => tr!("Index coupé").to_string(),
+                            (Some(_), 0, true) => tr!("Indexation…").to_string(),
                             (Some(_), n, s) => {
                                 let base = tr!("{total} éléments indexés", total = fmt_count(n));
                                 if s { format!("{base} · {}", tr!("mise à jour…")) } else { base }
                             }
                         };
-                        ui.label(
-                            RichText::new(format!("{}   —   {idx_info}", tr!("↑↓ choisir · Entrée ouvrir · Ctrl+Entrée nouvel onglet / ouvrir le fichier · Échap fermer")))
-                                .size(11.5)
-                                .color(p.muted),
-                        );
+                        ui.label(RichText::new(idx_info).size(11.5).color(p.muted)).on_hover_text(tr!("Ctrl+Entrée : onglet, ou ouvrir le fichier"));
                     });
             });
         if let Some((path, ctrl, is_dir)) = go {
@@ -303,13 +299,6 @@ impl App {
             // barre du haut : nom, position, aide
             let info = format!("{}   ·   {} / {}   ·   {}", e.name, idx, n, if e.is_dir { tr!("Dossier").into() } else { fsx::human_size(e.size) });
             ui.painter().text(pos2(r.center().x, r.top() + 30.0), Align2::CENTER_CENTER, info, FontId::proportional(16.0), Color32::WHITE);
-            ui.painter().text(
-                pos2(r.center().x, r.bottom() - 28.0),
-                Align2::CENTER_CENTER,
-                tr!("← → fichier précédent / suivant   ·   Espace ou Échap fermer   ·   double-clic ouvrir"),
-                FontId::proportional(12.5),
-                Color32::from_gray(170),
-            );
             if resp.double_clicked() {
                 open = true;
             } else if resp.clicked() {
@@ -376,9 +365,7 @@ impl App {
                         out.response.request_focus();
                         b.fresh = false;
                     }
-                    ui.end_row();
-                    ui.label("");
-                    ui.label(RichText::new(tr!("{nom} nom actuel · {n} numéro · {n:3} numéro sur 3 chiffres · {ext} extension · {date} date")).size(11.5).color(p.muted));
+                    out.response.response.clone().on_hover_text(tr!("{nom} · {n} ou {n:3} · {ext} · {date}"));
                     ui.end_row();
                     ui.label(tr!("Chercher"));
                     ui.add(egui::TextEdit::singleline(&mut b.find).desired_width(420.0).font(FontId::monospace(13.0)));
@@ -388,9 +375,9 @@ impl App {
                     ui.end_row();
                     ui.label("");
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut b.regex, tr!("Expression régulière ($1, $2… dans le remplacement)"));
+                        ui.checkbox(&mut b.regex, tr!("Regex"));
                         ui.add_space(12.0);
-                        ui.label(tr!("Numéro de départ"));
+                        ui.label(tr!("Départ"));
                         ui.add(egui::DragValue::new(&mut b.start).range(0..=999_999));
                     });
                     ui.end_row();
@@ -421,7 +408,7 @@ impl App {
                         close = true;
                     }
                     if !ok {
-                        ui.label(RichText::new(tr!("Noms en rouge : en double, déjà pris ou invalides")).color(p.del).size(12.0));
+                        ui.label(RichText::new(tr!("Noms en rouge : déjà pris ou invalides")).color(p.del).size(12.0));
                     }
                 });
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {

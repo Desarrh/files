@@ -612,6 +612,64 @@ pub fn open_claude_code(dir: &Path, demande: Option<&str>) -> bool {
     false
 }
 
+/// Image ou texte du presse-papiers. Un secret (coffre, gestionnaire de mots de passe) est refusé :
+/// il finirait en clair sur le disque.
+pub fn lire_colle() -> Result<crate::ops::Colle, String> {
+    use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    let secret: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing".encode_utf16().chain(Some(0)).collect();
+    if unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(secret.as_ptr())) } != 0 {
+        return Err(socle::tr!("contenu secret").into());
+    }
+    let rien = || socle::tr!("rien à coller").to_string();
+    let mut c = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    if let Ok(i) = c.get_image() {
+        return image::RgbaImage::from_raw(i.width as u32, i.height as u32, i.bytes.into_owned()).map(crate::ops::Colle::Image).ok_or_else(rien);
+    }
+    c.get_text().ok().filter(|t| !t.trim().is_empty()).map(crate::ops::Colle::Texte).ok_or_else(rien)
+}
+
+/// Avancement sur le bouton de la barre des tâches. Vit sur le fil des opérations.
+#[derive(Default)]
+pub struct BarreTaches {
+    liste: Option<windows::Win32::UI::Shell::ITaskbarList3>,
+    /// Dernier pourcentage montré (101 : sans mesure).
+    vu: Option<u64>,
+}
+
+impl BarreTaches {
+    pub fn avancer(&mut self, hwnd: isize, fait: usize, total: usize) {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+        use windows::Win32::UI::Shell::{TBPF_INDETERMINATE, TBPF_NORMAL, TaskbarList};
+        // (un seul élément : on ne sait pas où il en est)
+        let pc = if total > 1 { (fait as u64 * 100 / total as u64).clamp(1, 100) } else { 101 };
+        if hwnd == 0 || self.vu == Some(pc) {
+            return;
+        }
+        self.vu = Some(pc);
+        let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        unsafe {
+            if self.liste.is_none() {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                self.liste = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok();
+            }
+            if let Some(l) = &self.liste {
+                let _ = l.SetProgressState(h, if pc > 100 { TBPF_INDETERMINATE } else { TBPF_NORMAL });
+                if pc <= 100 {
+                    let _ = l.SetProgressValue(h, pc, 100);
+                }
+            }
+        }
+    }
+
+    pub fn finir(&mut self, hwnd: isize) {
+        if self.vu.take().is_some() {
+            if let Some(l) = &self.liste {
+                let _ = unsafe { l.SetProgressState(windows::Win32::Foundation::HWND(hwnd as *mut _), windows::Win32::UI::Shell::TBPF_NOPROGRESS) };
+            }
+        }
+    }
+}
+
 /// La souris est-elle au-dessus d'une autre fenêtre que celle-ci ?
 pub fn souris_ailleurs(hwnd: isize) -> bool {
     use windows_sys::Win32::Foundation::POINT;

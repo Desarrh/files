@@ -394,7 +394,7 @@ impl App {
                         let r = r.on_hover_text(t.path.display().to_string());
                         if detacher {
                             r.context_menu(|ui| {
-                                if ui.button(tr!("Déplacer dans une nouvelle fenêtre")).clicked() {
+                                if ui.button(tr!("Détacher")).clicked() {
                                     self.actions.push(Action::DetacherOnglet(i));
                                     ui.close();
                                 }
@@ -547,7 +547,7 @@ impl App {
                 ui.separator();
             }
             let mut hidden = self.s.show_hidden;
-            if ui.checkbox(&mut hidden, tr!("Afficher les fichiers cachés (Ctrl+H)")).changed() {
+            if ui.checkbox(&mut hidden, tr!("Fichiers cachés (Ctrl+H)")).changed() {
                 self.s.show_hidden = hidden;
                 for t in &mut self.tabs {
                     t.view_dirty = true;
@@ -556,20 +556,20 @@ impl App {
             ui.checkbox(&mut self.s.preview, tr!("Volet d’aperçu"));
             ui.add_enabled_ui(self.viewer.is_some(), |ui| {
                 ui.checkbox(&mut self.s.use_viewer, tr!("Viewer"))
-                    .on_hover_text(tr!("Images, PDF, Word, audio, vidéo et code s’ouvrent dans Viewer (double-clic, Entrée). Les pages web s’ouvrent toujours dans le navigateur."))
+                    .on_hover_text(tr!("Ouvre médias, PDF, Word et code dans Viewer"))
                     .on_disabled_hover_text(tr!("Viewer introuvable : installe-le avec Copper"));
                 ui.checkbox(&mut self.s.quick_viewer, tr!("Espace : lecteur"))
-                    .on_hover_text(tr!("Sinon, Espace ouvre l’aperçu plein écran intégré. Si le lecteur ne répond pas, l’aperçu intégré prend le relais."));
+                    .on_hover_text(tr!("Espace ouvre l’aperçu dans Viewer"));
             });
             ui.horizontal(|ui| {
                 ui.label(tr!("Icônes des fichiers :"));
                 ui.radio_value(&mut self.s.windows_icons, false, tr!("de l’app"));
                 ui.radio_value(&mut self.s.windows_icons, true, "Windows")
-                    .on_hover_text(tr!("Les icônes du système, par type de fichier (et par fichier pour les .exe, raccourcis et .ico). Chargées en arrière-plan."));
+                    .on_hover_text(tr!("Icônes de Windows"));
             });
             if ui
-                .checkbox(&mut self.s.global_index, tr!("Index de tous les disques (Ctrl+P)"))
-                .on_hover_text(tr!("Index de tous les noms de fichiers, reconstruit en arrière-plan (environ 40 octets par fichier en mémoire). Donne aussi l’onglet « Récents »."))
+                .checkbox(&mut self.s.global_index, tr!("Index des disques (Ctrl+P)"))
+                .on_hover_text(tr!("Recherche sur les disques et onglet « Récents »"))
                 .changed()
             {
                 self.index = if self.s.global_index { Some(crate::index::Index::start(&crate::app::ctx_commun(&self.ctx))) } else { None };
@@ -589,15 +589,15 @@ impl App {
                 let (o, f) = (self.s.onglets, self.s.plusieurs_fenetres);
                 ui.label(tr!("Ouvrir dans :"));
                 ui.add_enabled(!o || f, egui::Checkbox::new(&mut self.s.onglets, tr!("Onglets")))
-                    .on_hover_text(tr!("Plusieurs dossiers dans la même fenêtre. Sans onglets, chaque dossier ouvert a sa fenêtre."));
-                ui.add_enabled(!f || o, egui::Checkbox::new(&mut self.s.plusieurs_fenetres, tr!("Plusieurs fenêtres")))
-                    .on_hover_text(tr!("Ctrl+N ouvre une nouvelle fenêtre. On peut glisser des fichiers d’une fenêtre à l’autre."));
+                    .on_hover_text(tr!("Sans onglets, chaque dossier a sa fenêtre"));
+                ui.add_enabled(!f || o, egui::Checkbox::new(&mut self.s.plusieurs_fenetres, tr!("Fenêtres")))
+                    .on_hover_text(tr!("Ctrl+N : nouvelle fenêtre"));
             });
             let mut split = self.split_other.is_some();
             if ui.checkbox(&mut split, tr!("Double volet (F3)")).changed() {
                 self.actions.push(Action::ToggleSplit);
             }
-            if ui.button(tr!("Aller à un dossier…   Ctrl+P")).clicked() {
+            if ui.button(tr!("Aller à…   Ctrl+P")).clicked() {
                 self.actions.push(Action::OpenGoto);
                 ui.close();
             }
@@ -606,7 +606,7 @@ impl App {
                 let mut def = self.is_default;
                 if ui
                     .checkbox(&mut def, tr!("Files par défaut"))
-                    .on_hover_text(tr!("Ouvre les dossiers et Win+E dans cette app. Décocher rend la main à l’Explorateur Windows."))
+                    .on_hover_text(tr!("Ouvre les dossiers et Win+E avec Files"))
                     .changed()
                 {
                     self.set_default_explorer(def);
@@ -627,19 +627,19 @@ impl App {
                 ui.close();
             }
             ui.separator();
-            if ui.button(tr!("Ouvrir un terminal ici")).clicked() {
+            if ui.button(tr!("Terminal ici")).clicked() {
                 self.actions.push(Action::Terminal(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir dans VS Code")).clicked() {
+            if ui.button(tr!("VS Code")).clicked() {
                 self.actions.push(Action::Code(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir dans l’Explorateur Windows")).clicked() {
+            if ui.button(tr!("Explorateur Windows")).clicked() {
                 self.actions.push(Action::Reveal(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Copier le chemin du dossier")).clicked() {
+            if ui.button(tr!("Copier le chemin")).clicked() {
                 self.ctx.copy_text(cur.to_string_lossy().into_owned());
                 ui.close();
             }
@@ -653,18 +653,18 @@ impl App {
                 ui.label(socle::tr!(socle::i18n::txt::LANGUE));
                 socle::i18n::setting(ui, &mut self.s.langue);
             });
-            if ui.checkbox(&mut self.maj.reglages.auto, tr!("Mises à jour automatiques")).changed() {
+            if ui.checkbox(&mut self.maj.reglages.auto, tr!("Mises à jour auto")).changed() {
                 self.s.maj = self.maj.reglages.clone();
             }
             if ui
-                .button(tr!("Vérifier les mises à jour (v{v})", v = env!("CARGO_PKG_VERSION")))
+                .button(tr!("Mise à jour… (v{v})", v = env!("CARGO_PKG_VERSION")))
                 .on_hover_text(tr!(socle::i18n::txt::VERSIONS, app = "Files", v = env!("CARGO_PKG_VERSION"), s = socle::VERSION))
                 .clicked()
             {
                 self.actions.push(Action::CheckUpdate);
                 ui.close();
             }
-            if ui.button(tr!("Raccourcis clavier (F1)")).clicked() {
+            if ui.button(tr!("Raccourcis (F1)")).clicked() {
                 self.show_help = true;
                 ui.close();
             }
@@ -890,7 +890,7 @@ impl App {
                     let mut txt = String::new();
                     if let Some(s) = &t.search {
                         if s.running {
-                            txt = tr!("{n} résultat — recherche…|{n} résultats — recherche…", n = s.results.len());
+                            txt = tr!("{n} résultat…|{n} résultats…", n = s.results.len());
                         }
                     }
                     if !sel.is_empty() {
@@ -966,20 +966,20 @@ impl App {
                 acts.push(Action::Paste(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Annuler la dernière opération   Ctrl+Z")).clicked() {
+            if ui.button(tr!("Annuler   Ctrl+Z")).clicked() {
                 acts.push(Action::Undo);
                 ui.close();
             }
             ui.separator();
-            if !crate::recents::is_recents(&cur) && ui.button(tr!("Chercher les doublons")).clicked() {
+            if !crate::recents::is_recents(&cur) && ui.button(tr!("Doublons…")).clicked() {
                 acts.push(Action::Doublons(cur.clone()));
                 ui.close();
             }
-            if !crate::recents::is_recents(&cur) && ui.button(tr!("Recevoir depuis le téléphone…")).on_hover_text(tr!("Code QR à scanner : le téléphone envoie photos et fichiers dans ce dossier, par le Wi-Fi.")).clicked() {
+            if !crate::recents::is_recents(&cur) && ui.button(tr!("Recevoir du téléphone…")).on_hover_text(tr!("Par le Wi-Fi, avec un code QR")).clicked() {
                 acts.push(Action::Telephone(crate::telephone::Mode::Reception(cur.clone())));
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir Claude Code ici")).clicked() {
+            if ui.button(tr!("Claude Code ici")).clicked() {
                 acts.push(Action::ClaudeHere(cur.clone()));
                 ui.close();
             }
@@ -987,19 +987,19 @@ impl App {
                 acts.push(Action::Refresh);
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir un terminal ici")).clicked() {
+            if ui.button(tr!("Terminal ici")).clicked() {
                 acts.push(Action::Terminal(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir dans VS Code")).clicked() {
+            if ui.button(tr!("VS Code")).clicked() {
                 acts.push(Action::Code(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Propriétés du dossier")).clicked() {
+            if ui.button(tr!("Propriétés")).clicked() {
                 acts.push(Action::Properties(cur.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Plus d’options (menu Windows)")).clicked() {
+            if ui.button(tr!("Menu Windows")).clicked() {
                 acts.push(Action::NativeMenu(vec![cur.clone()]));
                 ui.close();
             }
@@ -1010,7 +1010,7 @@ impl App {
         if let Some(e) = &t.error {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(tr!("Impossible d’ouvrir ce dossier")).size(16.0).strong());
+                ui.label(RichText::new(tr!("Ouverture impossible")).size(16.0).strong());
                 ui.label(RichText::new(e).color(p.muted));
             });
             return;
@@ -1028,7 +1028,7 @@ impl App {
                 } else if !t.filter.is_empty() {
                     tr!("Aucun résultat")
                 } else {
-                    tr!("Ce dossier est vide")
+                    tr!("Vide")
                 };
                 ui.label(RichText::new(msg).color(p.muted).size(15.0));
             });
@@ -1249,8 +1249,13 @@ impl App {
         // grandes vignettes : colonnes d'au moins 180 px étirées sur toute la largeur
         let (gap, k) = ((12.0 * self.hab.densite()).round(), self.hab.apparence.taille_texte);
         let avail = ui.available_width() - 32.0;
-        let cols = ((avail + gap) / (160.0 + gap)).floor().max(1.0) as usize;
-        let cell_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(300.0);
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            let z = ui.input(|i| i.zoom_delta());
+            self.s.vignettes = (self.s.vignettes * z).clamp(0.6, 3.0);
+        }
+        let v = self.s.vignettes;
+        let cols = ((avail + gap) / (160.0 * v + gap)).floor().max(1.0) as usize;
+        let cell_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(300.0 * v.max(1.0));
         let thumb_h = (cell_w * 0.47).round();
         // maquette A : carte = vignette + 58, 12 entre deux rangées
         let card_h = thumb_h + (58.0 * k).round();
@@ -1315,7 +1320,7 @@ impl App {
                     let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(cell_w - 16.0, thumb_h));
                     let mut drawn = false;
                     if e.has_thumb() {
-                        if let Some(tex) = self.thumbs.get(&e.path, 320) {
+                        if let Some(tex) = self.thumbs.get(&e.path, if cell_w > 330.0 { 640 } else { 320 }) {
                             paint_thumb(ui, &tex, thumb, 9);
                             drawn = true;
                         }
@@ -1444,11 +1449,11 @@ impl App {
             }
             if e.is_dir {
                 self.menu_ouvrir_ailleurs(ui, &e.path, acts);
-                if ui.button(tr!("Chercher les doublons")).clicked() {
+                if ui.button(tr!("Doublons…")).clicked() {
                     acts.push(Action::Doublons(e.path.clone()));
                     ui.close();
                 }
-                if ui.button(tr!("Ouvrir un terminal ici")).clicked() {
+                if ui.button(tr!("Terminal ici")).clicked() {
                     acts.push(Action::Terminal(e.path.clone()));
                     ui.close();
                 }
@@ -1481,11 +1486,11 @@ impl App {
                 acts.push(Action::SetBackground(e.path.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir dans VS Code")).clicked() {
+            if ui.button(tr!("VS Code")).clicked() {
                 acts.push(Action::Code(e.path.clone()));
                 ui.close();
             }
-            if e.display.is_some() && ui.button(tr!("Afficher dans son dossier")).clicked() {
+            if e.display.is_some() && ui.button(tr!("Voir dans son dossier")).clicked() {
                 acts.push(Action::ShowInFolder(e.path.clone()));
                 ui.close();
             }
@@ -1498,7 +1503,7 @@ impl App {
                 acts.push(Action::Copy(false));
                 ui.close();
             }
-            if e.is_dir && ui.button(tr!("Coller dans ce dossier")).clicked() {
+            if e.is_dir && ui.button(tr!("Coller ici")).clicked() {
                 acts.push(Action::Paste(e.path.clone()));
                 ui.close();
             }
@@ -1507,11 +1512,11 @@ impl App {
                 ui.close();
             }
             if split {
-                if ui.button(tr!("Copier vers l’autre volet   F6")).clicked() {
+                if ui.button(tr!("Copier à côté   F6")).clicked() {
                     acts.push(Action::ToOtherPane(false));
                     ui.close();
                 }
-                if ui.button(tr!("Déplacer vers l’autre volet   Maj+F6")).clicked() {
+                if ui.button(tr!("Déplacer à côté   Maj+F6")).clicked() {
                     acts.push(Action::ToOtherPane(true));
                     ui.close();
                 }
@@ -1533,11 +1538,11 @@ impl App {
                 acts.push(Action::Unzip(e.path.clone()));
                 ui.close();
             }
-            if ui.button(RichText::new(tr!("Mettre à la corbeille   Suppr")).color(p.del)).clicked() {
+            if ui.button(RichText::new(tr!("Corbeille   Suppr")).color(p.del)).clicked() {
                 acts.push(Action::Trash);
                 ui.close();
             }
-            if ui.button(RichText::new(tr!("Supprimer définitivement   Maj+Suppr")).color(p.del).strong()).clicked() {
+            if ui.button(RichText::new(tr!("Supprimer   Maj+Suppr")).color(p.del).strong()).clicked() {
                 acts.push(Action::AskDelete);
                 ui.close();
             }
@@ -1549,15 +1554,15 @@ impl App {
             }
             self.sync_menu(ui, &e.path, e.is_dir, acts);
             self.share_menu(ui, &targets, acts);
-            if ui.button(tr!("Envoyer vers le téléphone…")).on_hover_text(tr!("Code QR à scanner : le téléphone télécharge par le Wi-Fi, sans Internet.")).clicked() {
+            if ui.button(tr!("Vers le téléphone…")).on_hover_text(tr!("Par le Wi-Fi, avec un code QR")).clicked() {
                 acts.push(Action::Telephone(crate::telephone::Mode::Envoi(targets.clone())));
                 ui.close();
             }
-            if ui.button(tr!("Afficher dans l’Explorateur Windows")).clicked() {
+            if ui.button(tr!("Explorateur Windows")).clicked() {
                 acts.push(Action::Reveal(e.path.clone()));
                 ui.close();
             }
-            if ui.button(tr!("Ouvrir Claude Code ici")).clicked() {
+            if ui.button(tr!("Claude Code ici")).clicked() {
                 acts.push(Action::ClaudeHere(if e.is_dir { e.path.clone() } else { tab_path.clone() }));
                 ui.close();
             }
@@ -1566,7 +1571,7 @@ impl App {
                 ui.close();
             }
             ui.separator();
-            if ui.button(tr!("Plus d’options (menu Windows)   Maj+clic droit")).clicked() {
+            if ui.button(tr!("Menu Windows   Maj+clic droit")).clicked() {
                 acts.push(Action::NativeMenu(targets.clone()));
                 ui.close();
             }
@@ -1587,12 +1592,12 @@ impl App {
             None
         };
         if doublons.is_some() && focus.is_none() {
-            ui.label(RichText::new(tr!("Clique sur un fichier pour le voir ici")).color(p.muted));
+            ui.label(RichText::new(tr!("Aucun fichier choisi")).color(p.muted));
             return;
         }
         if doublons.is_none() && sel.len() > 1 {
             let size: u64 = t.source().iter().filter(|e| t.selected.contains(&e.path)).map(|e| e.size).sum();
-            ui.label(RichText::new(tr!("{n} élément sélectionné|{n} éléments sélectionnés", n = sel.len())).size(15.0).strong());
+            ui.label(RichText::new(tr!("{n} sélectionné|{n} sélectionnés", n = sel.len())).size(15.0).strong());
             ui.label(RichText::new(fsx::human_size(size)).color(p.muted));
             return;
         }
@@ -1646,7 +1651,7 @@ impl App {
                     ui.label(RichText::new(lines).monospace().size(11.5).color(p.text));
                 });
             } else {
-                let col = if e.is_dir { p.accent } else { p.muted };
+                let col = self.color_of(&e.path).unwrap_or(if e.is_dir { p.accent } else { p.muted });
                 paint_icon(ui, rect.center(), 64.0, entry_icon(&e), col);
             }
         }
@@ -1790,9 +1795,9 @@ impl App {
         let Some(repo) = self.repo.as_mut() else {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(tr!("Ce dossier n’est pas suivi par git")).size(16.0).strong());
+                ui.label(RichText::new(tr!("Pas de dépôt git")).size(16.0).strong());
                 ui.add_space(10.0);
-                if ui.button(tr!("Initialiser un dépôt git ici")).clicked() {
+                if ui.button(tr!("Créer un dépôt")).clicked() {
                     self.actions.push(Action::GitInit(cur.clone()));
                 }
             });
@@ -1835,7 +1840,7 @@ impl App {
         if repo.changes.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(if repo.loaded { tr!("Rien à commit") } else { tr!("Lecture du statut git…") }).color(p.muted));
+                ui.label(RichText::new(if repo.loaded { tr!("Rien à commit") } else { tr!("Chargement…") }).color(p.muted));
             });
             self.actions.extend(acts);
             return;
@@ -1909,11 +1914,11 @@ impl App {
                         acts.push(Action::Open(abs.clone()));
                         ui.close();
                     }
-                    if ui.button(tr!("Ouvrir dans VS Code")).clicked() {
+                    if ui.button(tr!("VS Code")).clicked() {
                         acts.push(Action::Code(abs.clone()));
                         ui.close();
                     }
-                    if ui.button(tr!("Afficher dans son dossier")).clicked() {
+                    if ui.button(tr!("Voir dans son dossier")).clicked() {
                         acts.push(Action::ShowInFolder(abs.clone()));
                         ui.close();
                     }
@@ -1922,7 +1927,7 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    let label = if ch.kind == git::Kind::Untracked { tr!("Supprimer ce nouveau fichier (corbeille)") } else { tr!("Annuler les changements (restaurer)") };
+                    let label = if ch.kind == git::Kind::Untracked { tr!("Mettre à la corbeille") } else { tr!("Restaurer") };
                     if ui.button(label).clicked() {
                         acts.push(Action::GitRestoreAsk(ch.rel.clone(), ch.kind == git::Kind::Untracked));
                         ui.close();
@@ -2024,7 +2029,7 @@ impl App {
                     });
                     ui.add(
                         egui::TextEdit::multiline(&mut repo.msg)
-                            .hint_text(tr!("Message de commit (Ctrl+Entrée pour valider)"))
+                            .hint_text(tr!("Message (Ctrl+Entrée)"))
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );
@@ -2032,7 +2037,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let can = n > 0 && !repo.msg.trim().is_empty() && repo.busy.is_none();
                         let label = repo.busy.unwrap_or("");
-                        let btn = egui::Button::new(RichText::new(if label.is_empty() { tr!("Commit {n} fichier|Commit {n} fichiers", n = n) } else { label.to_string() }).color(p.on_accent).strong())
+                        let btn = egui::Button::new(RichText::new(if label.is_empty() { tr!("Commit ({n})", n = n) } else { label.to_string() }).color(p.on_accent).strong())
                             .fill(p.accent)
                             .min_size(vec2(160.0, 36.0));
                         if ui.add_enabled(can, btn).clicked() || (can && ctrl_enter) {
@@ -2081,7 +2086,7 @@ impl App {
                             });
                         }
                         None => {
-                            ui.label(RichText::new(tr!("Sélectionne un changement pour voir le diff")).color(p.muted));
+                            ui.label(RichText::new(tr!("Aucun fichier choisi")).color(p.muted));
                         }
                     }
                 });
@@ -2091,13 +2096,13 @@ impl App {
             if repo.diff_for.is_none() || repo.diff_for != sel {
                 if sel.is_some() {
                     ui.add_space(20.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Chargement du diff…")).color(p.muted)));
+                    ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Chargement…")).color(p.muted)));
                 }
                 return;
             }
             if repo.diff.is_empty() {
                 ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Pas de différence texte (fichier binaire ou vide)")).color(p.muted)));
+                ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Pas de texte à comparer")).color(p.muted)));
                 return;
             }
             diff_view(ui, &p, &repo.diff, "diff_scroll", &repo.root, sel.as_deref(), &mut self.remarques);
@@ -2142,14 +2147,14 @@ impl App {
             Some((i, lines, _, _)) if *i == id => {
                 if lines.is_empty() {
                     ui.add_space(20.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Pas de différence texte (fichiers binaires, ou passe sans instantané git)")).color(p.muted)));
+                    ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Pas de texte à comparer")).color(p.muted)));
                 } else {
                     diff_view(ui, &p, lines, "burst_diff_scroll", &root, None, remarques);
                 }
             }
             _ => {
                 ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Calcul du diff de la passe…")).color(p.muted)));
+                ui.vertical_centered(|ui| ui.label(RichText::new(tr!("Chargement…")).color(p.muted)));
             }
         });
     }
@@ -2161,7 +2166,7 @@ impl App {
         let ids: Vec<u64> = self.bursts.list.iter().filter(|b| b.root == root).map(|b| b.id).collect();
         if ids.is_empty() {
             ui.label(RichText::new(tr!("Aucune passe")).color(p.muted))
-                .on_hover_text(tr!("Les fichiers modifiés d’affilée (par Claude ou un autre outil) sont regroupés ici ; une passe se termine après 20 s sans écriture."));
+                .on_hover_text(tr!("Fichiers changés d’affilée, regroupés"));
             return;
         }
         let mut acts = Vec::new();
@@ -2216,7 +2221,7 @@ impl App {
                 // Claude Code sur le dépôt (à droite de la ligne)
                 let br = Rect::from_center_size(pos2(rect.right() - 18.0, cy), vec2(26.0, 26.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-                if icons::button(&mut child, Icon::Command, 24.0, Look::tool(&p), tr!("Ouvrir Claude Code sur ce dépôt")).clicked() {
+                if icons::button(&mut child, Icon::Command, 24.0, Look::tool(&p), tr!("Claude Code ici")).clicked() {
                     acts.push(Action::ClaudeHere(root.clone()));
                 }
                 if resp.clicked() {
@@ -2225,7 +2230,7 @@ impl App {
                         acts.push(Action::BurstView(id));
                     }
                 }
-                resp.on_hover_text(tr!("Clic : fichiers de la passe et diff cumulé à droite"));
+                resp.on_hover_text(tr!("Voir le diff"));
                 if expanded {
                     for (rel, a) in b.files.iter().take(500) {
                         let (fr, fresp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
@@ -2286,20 +2291,20 @@ impl App {
         let (title, body, yes) = match c {
             Confirm::Delete(paths) => (
                 tr!("Supprimer définitivement ?"),
-                tr!("{n} élément sera supprimé sans passer par la corbeille. C’est irréversible.|{n} éléments seront supprimés sans passer par la corbeille. C’est irréversible.", n = paths.len()),
+                tr!("{n} élément, sans corbeille. Irréversible.|{n} éléments, sans corbeille. Irréversible.", n = paths.len()),
                 tr!("Supprimer"),
             ),
             Confirm::Doublons { n, octets, .. } => (
                 tr!("Mettre les doublons à la Corbeille ?"),
-                tr!("{n} fichier ({taille}) ira à la Corbeille. Au moins une copie de chaque fichier est gardée. Juste avant, chaque fichier est comparé une dernière fois à la copie gardée ; s’il a changé, il reste en place.|{n} fichiers ({taille}) iront à la Corbeille. Au moins une copie de chaque fichier est gardée. Juste avant, chaque fichier est comparé une dernière fois à la copie gardée ; s’il a changé, il reste en place.", n = n, taille = fsx::human_size(*octets)),
+                tr!("{n} fichier ({taille}). Une copie de chacun est gardée.|{n} fichiers ({taille}). Une copie de chacun est gardée.", n = n, taille = fsx::human_size(*octets)),
                 tr!("Mettre à la Corbeille"),
             ),
             Confirm::Restore { rel, untracked } => (
                 tr!("Annuler les changements ?"),
                 if *untracked {
-                    tr!("Le nouveau fichier « {rel} » sera mis à la corbeille.", rel = rel)
+                    tr!("« {rel} » ira à la corbeille.", rel = rel)
                 } else {
-                    tr!("« {rel} » reviendra à sa version du dernier commit. Les modifications non commitées seront perdues.", rel = rel)
+                    tr!("« {rel} » : retour au dernier commit, modifications perdues.", rel = rel)
                 },
                 tr!("Restaurer"),
             ),
@@ -2313,9 +2318,9 @@ impl App {
                     tr!("Annuler toute la passe ?"),
                     format!(
                         "{}{}. {}",
-                        tr!("{n} fichier revient à son état d’avant la passe|{n} fichiers reviennent à leur état d’avant la passe", n = n),
-                        if created > 0 { format!(" ({})", tr!("{n} fichier créé part à la corbeille|{n} fichiers créés partent à la corbeille", n = created)) } else { String::new() },
-                        tr!("Tu pourras la rétablir ensuite.")
+                        tr!("{n} fichier remis comme avant|{n} fichiers remis comme avant", n = n),
+                        if created > 0 { format!(" ({})", tr!("{n} à la corbeille", n = created)) } else { String::new() },
+                        tr!("Réversible.")
                     ),
                     tr!("Annuler la passe"),
                 )
@@ -2363,7 +2368,7 @@ impl App {
             ui.label(RichText::new(quoi).strong());
             ui.add_space(6.0);
             if b.programmes.is_empty() {
-                ui.label(tr!("Utilisé par un autre programme."));
+                ui.label(tr!("Programme inconnu"));
             } else {
                 ui.label(tr!("Utilisé par :"));
                 for nom in b.programmes.iter().take(6) {
@@ -2374,7 +2379,6 @@ impl App {
                 }
             }
             ui.add_space(6.0);
-            ui.label(RichText::new(tr!("Ferme-le, puis réessaie.")).color(p.muted));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(RichText::new(tr!("Réessayer")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
@@ -2409,12 +2413,13 @@ impl App {
         let geste = |label: &str, keys: &str| Command::new("", label).group(tr!("Gestes")).keys(keys).enabled(false);
         help.extend([
             geste(tr!("Ouvrir"), "Entrée"),
-            geste(tr!("Aller au fichier qui commence par…"), "Lettres"),
-            geste(tr!("Déplacer vers un dossier (copier avec Ctrl)"), "Glisser"),
-            geste(tr!("Ouvrir un dossier dans un onglet"), "Clic molette"),
+            geste(tr!("Aller à un fichier"), "Lettres"),
+            geste(tr!("Déplacer (Ctrl : copier)"), "Glisser"),
+            geste(tr!("Ouvrir en onglet"), "Clic molette"),
             geste(tr!("Étendre la sélection"), "Maj+flèches"),
-            geste(tr!("Déplier ou replier un dossier dans la liste"), "→ / ←"),
-            geste(tr!("Filtrer par type, extension, taille ou date"), "type:image ext:pdf size:>10mb dm:7d"),
+            geste(tr!("Taille des vignettes"), "Ctrl+molette"),
+            geste(tr!("Déplier / replier"), "→ / ←"),
+            geste(tr!("Filtres"), "type:image ext:pdf size:>10mb dm:7d"),
         ]);
         socle::ui::help_window(&ctx, &p, &mut self.show_help, &help);
     }
@@ -2533,7 +2538,7 @@ impl App {
     /// Icône d'un élément : icône vectorielle de l'app (ou icône Windows, selon le réglage).
     pub fn paint_entry_icon(&mut self, ui: &Ui, center: egui::Pos2, size: f32, e: &Entry, color: Color32) {
         if self.s.windows_icons {
-            if let Some(tex) = self.sysicons.get(e) {
+            if let Some(tex) = self.sysicons.get(e, self.color_of(&e.path)) {
                 let side = size * 1.15;
                 let r = Rect::from_center_size(center, vec2(side, side));
                 ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);

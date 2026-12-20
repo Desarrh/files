@@ -306,11 +306,11 @@ impl App {
 
     /// « Ouvrir dans un nouvel onglet » et « … une nouvelle fenêtre », selon les réglages.
     pub fn menu_ouvrir_ailleurs(&self, ui: &mut Ui, dossier: &Path, acts: &mut Vec<Action>) {
-        if self.s.onglets && ui.button(tr!("Ouvrir dans un nouvel onglet")).clicked() {
+        if self.s.onglets && ui.button(tr!("Ouvrir en onglet")).clicked() {
             acts.push(Action::NewTab(dossier.to_path_buf()));
             ui.close();
         }
-        if self.s.plusieurs_fenetres && ui.button(tr!("Ouvrir dans une nouvelle fenêtre")).clicked() {
+        if self.s.plusieurs_fenetres && ui.button(tr!("Ouvrir en fenêtre")).clicked() {
             acts.push(Action::NewWindow(dossier.to_path_buf()));
             ui.close();
         }
@@ -337,7 +337,7 @@ impl App {
     /// Sous-menu « Épingler dans » (groupes + nouveau groupe) ou « Retirer des épingles ».
     pub fn pin_menu(&self, ui: &mut Ui, path: &Path, acts: &mut Vec<Action>) {
         if self.is_pinned(path) {
-            if ui.button(tr!("Retirer des épingles")).clicked() {
+            if ui.button(tr!("Désépingler")).clicked() {
                 acts.push(Action::Place(PlaceAction::Unpin(path.to_path_buf())));
                 ui.close();
             }
@@ -430,7 +430,7 @@ impl App {
                         let icon = if crate::recents::is_recents(&it.path) { Icon::Clock } else { quick_icon(&it.name) };
                         let path = it.path.clone();
                         let resp = self.side_item(ui, icon, quick_name(&it.name), &it.path, Some(SideDrag::Quick(i)), &mut acts, |app, ui, acts| {
-                            if ui.button(tr!("Retirer de l’accès rapide")).clicked() {
+                            if ui.button(tr!("Retirer")).clicked() {
                                 acts.push(Action::Place(PlaceAction::QuickRemove(i)));
                                 ui.close();
                             }
@@ -456,7 +456,7 @@ impl App {
                             let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
                             let path_c = path.clone();
                             let resp = self.side_item(ui, Icon::Pin, &name, path, Some(SideDrag::Pin(g, i)), &mut acts, |app, ui, acts| {
-                                if ui.button(tr!("Retirer des épingles")).clicked() {
+                                if ui.button(tr!("Désépingler")).clicked() {
                                     acts.push(Action::Place(PlaceAction::Unpin(path_c.clone())));
                                     ui.close();
                                 }
@@ -492,7 +492,7 @@ impl App {
                         let mut fill = bar;
                         fill.set_width(bar.width() * used);
                         ui.painter().rect_filled(fill, CornerRadius::same(3), if used > 0.9 { p.del } else if used > 0.75 { p.live } else { p.accent });
-                        let libre = tr!("{libre} libres sur {total}", libre = crate::fsx::human_size(d.free), total = crate::fsx::human_size(d.total));
+                        let libre = tr!("{libre} libres", libre = crate::fsx::human_size(d.free), total = crate::fsx::human_size(d.total));
                         let t = Rect::from_center_size(pos2(rect.center().x, r.rect.center().y + 30.0), vec2(rect.width(), 16.0));
                         socle::ui::paint_text_left(ui, t, x, &libre, FontId::proportional(11.5), p.muted, rect.right() - x);
                     }
@@ -549,7 +549,7 @@ impl App {
             }
             let custom = self.s.quick_custom.is_some();
             resp.on_hover_text(tr!("Glisser un dossier ici pour l’ajouter")).context_menu(|ui| {
-                if ui.add_enabled(custom, egui::Button::new(tr!("Rétablir les entrées par défaut"))).clicked() {
+                if ui.add_enabled(custom, egui::Button::new(tr!("Par défaut"))).clicked() {
                     acts.push(Action::Place(PlaceAction::QuickReset));
                     ui.close();
                 }
@@ -595,7 +595,7 @@ impl App {
         if let Some(SideDrag::Pin(fg, fi)) = resp.dnd_release_payload::<SideDrag>().map(|d| *d) {
             acts.push(Action::Place(PlaceAction::MovePin { from: (fg, fi), to: (g, gr.paths.len()) }));
         }
-        resp.clone().on_hover_text(tr!("Clic : replier / déplier · glisser un dossier ici pour l’épingler")).context_menu(|ui| {
+        resp.clone().on_hover_text(tr!("Dépose un dossier pour l’épingler")).context_menu(|ui| {
             if ui.button(tr!("Renommer le groupe…")).clicked() {
                 acts.push(Action::Place(PlaceAction::GroupRename(g)));
                 ui.close();
@@ -697,11 +697,11 @@ impl App {
         let is_dir = !crate::recents::is_recents(path);
         r.context_menu(|ui| {
             self.menu_ouvrir_ailleurs(ui, path, acts);
-            if is_dir && ui.button(tr!("Ouvrir un terminal ici")).clicked() {
+            if is_dir && ui.button(tr!("Terminal ici")).clicked() {
                 acts.push(Action::Terminal(path.clone()));
                 ui.close();
             }
-            if is_dir && ui.button(tr!("Chercher les doublons")).clicked() {
+            if is_dir && ui.button(tr!("Doublons…")).clicked() {
                 acts.push(Action::Doublons(path.clone()));
                 ui.close();
             }

@@ -263,6 +263,7 @@ impl Runner {
         });
         // Coffre : Windows Hello se rattache à la fenêtre ; fermeture au verrouillage et à la veille.
         app.hwnd = hwnd;
+        app.ops.hwnd.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         app.hab.set_fenetre(hwnd);
         let r = renderer.clone();
         app.hab.suivre(move |px, w, h| {

@@ -70,10 +70,10 @@ fn label_state(f: &synchro::Folder, online: usize) -> (String, bool) {
         return (tr!("Synchronisation…").into(), true);
     }
     if f.devices.is_empty() {
-        return (tr!("Prêt · invite quelqu’un").into(), false);
+        return (tr!("Prêt").into(), false);
     }
     if online == 0 {
-        return (tr!("À jour ici · aucun autre PC connecté").into(), false);
+        return (tr!("À jour · aucun PC connecté").into(), false);
     }
     (tr!("À jour · {n} PC connecté|À jour · {n} PC connectés", n = online), false)
 }
@@ -96,13 +96,13 @@ impl App {
             return;
         }
         if on && crate::winx::virtualized() {
-            self.toast(tr!("Files a été lancé depuis une autre app (conteneur) : relance-le depuis le menu Démarrer pour activer la synchro"), true);
+            self.toast(tr!("Relance Files depuis le menu Démarrer d’abord"), true);
             self.s.sync = false;
             return;
         }
         self.s.sync = on;
         if on {
-            self.sync.status = tr!("Installation de Syncthing (14 Mo, une seule fois)…").into();
+            self.sync.status = tr!("Installation…").into();
             self.sync.hub = Some(Hub::start(synchro::dir(), Net::Internet, crate::app::ctx_commun(&self.ctx)));
             if let Err(e) = synchro::set_autostart(true) {
                 self.toast(tr!("Synchro active, mais pas au démarrage de Windows : {e}", e = e), true);
@@ -113,7 +113,7 @@ impl App {
             }
             let _ = synchro::set_autostart(false);
             self.sync = SyncState::default();
-            self.toast(tr!("Synchro coupée. Les fichiers restent en place ; la réactiver reprend là où elle en était."), false);
+            self.toast(tr!("Synchro coupée, fichiers gardés"), false);
         }
     }
 
@@ -282,7 +282,7 @@ impl App {
                 }
                 let ignored = f.ignores.iter().any(|i| i.eq_ignore_ascii_case(&synchro::ignore_pattern(&rel)));
                 let label = if ignored { tr!("Synchroniser de nouveau") } else { tr!("Ne pas synchroniser") };
-                if ui.button(label).on_hover_text(tr!("Ce fichier ou dossier reste sur ce PC, mais n’est plus envoyé aux autres.")).clicked() {
+                if ui.button(label).on_hover_text(tr!("Reste sur ce PC seulement")).clicked() {
                     acts.push(Action::Sync(SyncAct::Ignore { folder: f.id.clone(), rel: real_rel(&f.path, path), on: !ignored }));
                     ui.close();
                 }
@@ -291,7 +291,6 @@ impl App {
                 let targets: Vec<&synchro::Folder> = snap.folders.iter().filter(|f| f.ignores.last().map(|l| l.as_str()) != Some("*")).collect();
                 if !targets.is_empty() {
                     ui.menu_button(tr!("Déplacer dans la synchro"), |ui| {
-                        ui.label(RichText::new(tr!("Un raccourci reste ici : rien ne change pour les programmes qui y écrivent.")).size(12.0).color(self.pal.muted));
                         for f in targets {
                             if ui.button(tr!("Dans « {nom} »", nom = f.label)).clicked() {
                                 let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
@@ -301,7 +300,7 @@ impl App {
                         }
                     });
                 }
-                if ui.button(tr!("Synchroniser ce dossier…")).on_hover_text(tr!("Le garder à jour entre tes PC, avec les versions précédentes.")).clicked() {
+                if ui.button(tr!("Synchroniser ce dossier…")).on_hover_text(tr!("À jour entre tes PC, avec versions")).clicked() {
                     acts.push(Action::Sync(SyncAct::AddFolder(path.to_path_buf())));
                     ui.close();
                 }
@@ -361,7 +360,7 @@ impl App {
             };
             socle::icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.top() + 13.0), vec2(16.0, 16.0)), icon, col);
             ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 13.0), Align2::LEFT_CENTER, &f.label, egui::FontId::proportional(13.5), p.text);
-            let sub = if conflicts > 0 { tr!("{n} conflit à régler|{n} conflits à régler", n = conflicts) } else { state };
+            let sub = if conflicts > 0 { tr!("{n} conflit|{n} conflits", n = conflicts) } else { state };
             socle::ui::paint_text_left(ui, egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 20.0), vec2(rect.width(), 18.0)), rect.left() + 32.0, &sub, egui::FontId::proportional(11.5), if conflicts > 0 { p.del } else { p.muted }, rect.width() - 36.0);
             if r.clicked() {
                 acts.push(Action::Navigate(f.path.clone()));
@@ -374,13 +373,13 @@ impl App {
     pub fn sync_more_menu(&mut self, ui: &mut Ui) {
         let mut on = self.s.sync;
         if ui
-            .checkbox(&mut on, tr!("Synchro de dossiers entre PC"))
-            .on_hover_text(tr!("Garde des dossiers à jour entre tes PC (et un NAS), chiffré, avec les versions précédentes. Tourne en arrière-plan et démarre avec Windows. Windows demandera une fois d’autoriser le réseau."))
+            .checkbox(&mut on, tr!("Synchro entre PC"))
+            .on_hover_text(tr!("Dossiers à jour entre tes PC, chiffrés. Démarre avec Windows."))
             .changed()
         {
             self.set_sync(on);
         }
-        if self.s.sync && ui.button(tr!("Rejoindre un dossier avec une invitation…")).clicked() {
+        if self.s.sync && ui.button(tr!("Rejoindre un dossier…")).clicked() {
             self.sync_apply(SyncAct::Join);
             ui.close();
         }
@@ -416,7 +415,7 @@ impl App {
                 } else {
                     hub.run(&ctx, move |api| {
                         synchro::add_folder(api, &path, &[])?;
-                        Ok(tr!("« {nom} » est synchronisé. Clic droit dessus → Synchro → Inviter quelqu’un.", nom = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
+                        Ok(tr!("« {nom} » est synchronisé", nom = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
                     });
                 }
             }
@@ -473,10 +472,9 @@ impl App {
             Some(SyncWin::Invite { label, code }) => {
                 win(tr!("Inviter quelqu’un")).show(&ctx, |ui| {
                     ui.set_max_width(440.0);
-                    ui.label(tr!("Envoie ce code à la personne à inviter dans « {nom} ». Il est déjà copié. Il marche 24 h.", nom = label));
+                    ui.label(tr!("Code pour « {nom} », copié, valable 24 h", nom = label)).on_hover_text(tr!("Chez l’autre : menu ⋯ → Rejoindre un dossier"));
                     ui.add_space(6.0);
                     ui.add(egui::TextEdit::multiline(&mut code.as_str()).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(420.0));
-                    ui.label(RichText::new(tr!("De son côté : menu ⋯ → Synchro → « Rejoindre un dossier avec une invitation ». Tu devras ensuite accepter sa demande ici.")).size(12.0).color(p.muted));
                     ui.horizontal(|ui| {
                         if ui.button(tr!("Copier")).clicked() {
                             ui.ctx().copy_text(code.clone());
@@ -490,7 +488,7 @@ impl App {
             Some(SyncWin::Join { code, path, err }) => {
                 win(tr!("Rejoindre un dossier")).show(&ctx, |ui| {
                     ui.set_max_width(460.0);
-                    ui.label(tr!("Colle le code d’invitation reçu :"));
+                    ui.label(tr!("Code d’invitation"));
                     let r = ui.add(egui::TextEdit::multiline(code).font(egui::TextStyle::Monospace).desired_rows(3).desired_width(440.0));
                     let inv = Invite::decode(code);
                     if r.changed() {
@@ -501,8 +499,8 @@ impl App {
                     }
                     match &inv {
                         Ok(i) => {
-                            ui.label(RichText::new(tr!("Dossier « {nom} » partagé par {appareil}.", nom = i.l, appareil = i.n)).color(p.add));
-                            ui.label(tr!("Où le mettre sur ce PC ?"));
+                            ui.label(RichText::new(tr!("« {nom} » de {appareil}", nom = i.l, appareil = i.n)).color(p.add));
+                            ui.label(tr!("Emplacement"));
                             ui.add(egui::TextEdit::singleline(path).desired_width(440.0));
                         }
                         Err(e) if !code.trim().is_empty() => {
@@ -520,7 +518,7 @@ impl App {
                                 let dest = PathBuf::from(path.trim());
                                 hub.run(&hub_ctx, move |api| {
                                     synchro::join(api, &i, &dest, &[])?;
-                                    Ok(tr!("Demande envoyée à {appareil}. Dès qu’il l’accepte, « {nom} » se remplit tout seul.", appareil = i.n, nom = i.l))
+                                    Ok(tr!("Demande envoyée à {appareil}", appareil = i.n))
                                 });
                                 close = true;
                             }
@@ -536,7 +534,7 @@ impl App {
                 win(&tr!("Appareils — {nom}", nom = f.label)).show(&ctx, |ui| {
                     ui.set_max_width(460.0);
                     if f.devices.is_empty() {
-                        ui.label(RichText::new(tr!("Aucun autre appareil pour l’instant.")).color(p.muted));
+                        ui.label(RichText::new(tr!("Aucun")).color(p.muted));
                     }
                     for d in &f.devices {
                         let dev = snap.devices.iter().find(|x| &x.id == d);
@@ -560,15 +558,15 @@ impl App {
                         for inv in invites {
                             ui.horizontal(|ui| {
                                 let left = (inv.expires - synchro::now()).max(0) / 3600;
-                                ui.label(tr!("Invitation en attente (encore {heures} h)", heures = left));
-                                if ui.button(tr!("Annuler l’invitation")).clicked() {
+                                ui.label(tr!("Invitation · {heures} h", heures = left));
+                                if ui.button(tr!("Annuler")).clicked() {
                                     self.s.sync_invites.retain(|i| *i != inv);
                                 }
                             });
                         }
                     }
                     ui.separator();
-                    ui.label(tr!("Ajouter un appareil par son code (NAS, PC sans l’explorateur) :"));
+                    ui.label(tr!("Ajouter un appareil (code)"));
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(add).hint_text("XXXXXXX-XXXXXXX-…").desired_width(330.0));
                         if ui.add_enabled(!add.trim().is_empty(), egui::Button::new(tr!("Ajouter"))).clicked() {
@@ -577,7 +575,7 @@ impl App {
                                 hub.run(&hub_ctx, move |api| {
                                     let id = synchro::check_device_id(api, &id)?;
                                     synchro::share(api, &fid, &id, "")?;
-                                    Ok(tr!("Appareil ajouté. Sur lui, accepte le dossier une fois (ou règle-le pour accepter tout seul).").into())
+                                    Ok(tr!("Appareil ajouté : accepte le dossier dessus").into())
                                 });
                                 add.clear();
                             }
@@ -589,7 +587,7 @@ impl App {
                         ui.horizontal(|ui| {
                             let n = if r.name.is_empty() { r.id.chars().take(7).collect() } else { r.name.clone() };
                             ui.label(RichText::new(tr!("« {appareil} » demande l’accès", appareil = n)).color(p.live)).on_hover_text(&r.id);
-                            if ui.button(tr!("Accepter pour ce dossier")).clicked() {
+                            if ui.button(tr!("Accepter")).clicked() {
                                 if let Some(hub) = &self.sync.hub {
                                     let (fid, id, n2) = (folder.clone(), r.id.clone(), n.clone());
                                     hub.run(&hub_ctx, move |api| synchro::share(api, &fid, &id, &n2).map(|_| tr!("{appareil} a maintenant accès à ce dossier", appareil = n2)));
@@ -598,9 +596,9 @@ impl App {
                         });
                     }
                     ui.collapsing(tr!("Ajouter un téléphone Android"), |ui| {
-                        ui.label(tr!("1. Installe l’appli gratuite « Syncthing-Fork » (F-Droid ou GitHub)."));
-                        ui.label(tr!("2. Dans l’appli : Appareils → + → icône QR, et scanne ce code."));
-                        ui.label(tr!("3. Ici, accepte sa demande, puis partage-lui ce dossier. Dans l’appli, autorise l’arrière-plan (batterie) une fois : ensuite tout est automatique."));
+                        ui.label(tr!("1. Installe Syncthing-Fork"));
+                        ui.label(tr!("2. Appareils → + → QR : scanne ce code"));
+                        ui.label(tr!("3. Accepte sa demande ici"));
                         crate::partage_ui::draw_qr(ui, &snap.my_id, 170.0);
                     });
                     ui.horizontal(|ui| {
@@ -627,22 +625,21 @@ impl App {
                             ui.label(RichText::new(e.as_str()).color(p.del));
                         }
                         Some(Ok(vs)) if vs.is_empty() => {
-                            ui.label(tr!("Aucune version précédente pour l’instant : elles apparaissent quand un autre PC modifie ou supprime un fichier."));
+                            ui.label(tr!("Aucune"));
                         }
                         Some(Ok(vs)) => {
                             let now = synchro::now();
                             let oldest = vs.values().flatten().filter_map(|v| synchro::ts(&v.mod_time)).min().unwrap_or(now);
                             let max_h = (((now - oldest) as f32) / 3600.0).max(1.0);
-                            ui.label(tr!("Fais glisser pour revoir le dossier tel qu’il était :"));
                             ui.add(egui::Slider::new(hours, 0.02..=max_h).logarithmic(true).show_value(false));
                             let t = now - (*hours * 3600.0) as i64;
                             let when = rewind_date(t);
                             ui.label(RichText::new(tr!("État du {quand}", quand = when)).strong());
                             let plan = synchro::plan_restore(vs, t);
                             if plan.is_empty() {
-                                ui.label(RichText::new(tr!("Rien n’a changé depuis ce moment (ou pas de version gardée).")).color(p.muted));
+                                ui.label(RichText::new(tr!("Aucun changement")).color(p.muted));
                             } else {
-                                ui.label(RichText::new(tr!("{n} fichier reviendrait à cet état :|{n} fichiers reviendraient à cet état :", n = plan.len())).color(p.muted));
+                                ui.label(RichText::new(tr!("{n} fichier|{n} fichiers", n = plan.len())).color(p.muted));
                                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                                     for (file, v) in plan.iter().take(300) {
                                         ui.horizontal(|ui| {
@@ -651,8 +648,8 @@ impl App {
                                         });
                                     }
                                 });
-                                ui.label(RichText::new(tr!("La version actuelle de chaque fichier est gardée dans les versions. Les fichiers créés depuis restent en place.")).size(12.0).color(p.muted));
-                                if ui.add(egui::Button::new(RichText::new(tr!("Restaurer ce fichier|Restaurer ces {n} fichiers", n = plan.len())).color(p.on_accent).strong()).fill(p.accent)).clicked() {
+                                ui.label(RichText::new(tr!("La version actuelle reste gardée")).size(12.0).color(p.muted));
+                                if ui.add(egui::Button::new(RichText::new(tr!("Restaurer ({n})", n = plan.len())).color(p.on_accent).strong()).fill(p.accent)).clicked() {
                                     if let Some(hub) = &self.sync.hub {
                                         let fid = folder.clone();
                                         hub.run(&hub_ctx, move |api| {
@@ -680,7 +677,7 @@ impl App {
                 let label = snap.folders.iter().find(|f| f.id == *folder).map(|f| f.label.clone()).unwrap_or_default();
                 egui::Window::new(tr!("Conflits — {nom}", nom = label)).collapsible(false).default_width(720.0).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
                     if list.is_empty() {
-                        ui.label(tr!("Aucun conflit. Quand deux PC modifient le même fichier en même temps, les deux versions sont gardées et apparaissent ici."));
+                        ui.label(tr!("Aucun"));
                     }
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
                         for ci in &list {
@@ -733,19 +730,18 @@ impl App {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 win(&tr!("Synchroniser le dépôt « {nom} »", nom = name)).show(&ctx, |ui| {
                     ui.set_max_width(560.0);
-                    ui.label(tr!("C’est un dépôt Git : le code passe déjà par GitHub. Choisis les données hors Git à avoir sur les deux PC (logs, résultats, bases)."));
-                    ui.label(RichText::new(tr!("Jamais partagés : le code, .git, node_modules, les dossiers de build et les secrets (.env, clés).")).size(12.0).color(p.muted));
+                    ui.label(tr!("Données hors Git à synchroniser")).on_hover_text(tr!("Jamais : code, .git, node_modules, builds, secrets"));
                     ui.add_space(4.0);
                     match items {
                         None => {
-                            ui.label(RichText::new(tr!("Recherche de ce que Git ignore…")).color(p.muted));
+                            ui.label(RichText::new(tr!("Recherche…")).color(p.muted));
                         }
                         Some(Err(e)) => {
                             ui.label(RichText::new(e.as_str()).color(p.del));
                         }
                         Some(Ok(list)) => {
                             if list.is_empty() {
-                                ui.label(tr!("Git n’ignore aucun fichier de données ici : rien à synchroniser."));
+                                ui.label(tr!("Aucune"));
                             }
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                                 for it in list.iter() {
@@ -765,7 +761,7 @@ impl App {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 let ok = !checked.is_empty();
-                                let txt = tr!("Synchroniser ({n} élément, {taille})|Synchroniser ({n} éléments, {taille})", n = checked.len(), taille = crate::fsx::human_size(total));
+                                let txt = tr!("Synchroniser ({n} · {taille})", n = checked.len(), taille = crate::fsx::human_size(total));
                                 if ui.add_enabled(ok, egui::Button::new(RichText::new(txt).color(p.on_accent).strong()).fill(p.accent)).clicked() {
                                     if let Some(hub) = &self.sync.hub {
                                         let mut inc: Vec<String> = checked.iter().cloned().collect();
@@ -773,7 +769,7 @@ impl App {
                                         let (dir, rules) = (path.clone(), synchro::repo_ignores(&inc));
                                         hub.run(&hub_ctx, move |api| {
                                             synchro::add_folder(api, &dir, &rules)?;
-                                            Ok(tr!("Dépôt synchronisé (données hors Git seulement). Clic droit dessus → Synchro → Inviter quelqu’un.").into())
+                                            Ok(tr!("Dépôt synchronisé, hors Git seulement").into())
                                         });
                                     }
                                     close = true;
@@ -794,11 +790,11 @@ impl App {
                     ui.set_max_width(460.0);
                     ui.label(format!("{}\n{}\n{}\n{}", tr!("Le contenu de"), src.display(), tr!("va dans"), dest.display()));
                     ui.label(if dest.exists() {
-                        tr!("Ce dossier existe déjà (reçu de l’autre PC) : les deux contenus sont réunis, rien n’est écrasé (un nom déjà pris devient « nom (de ce PC) »).")
+                        tr!("Dossiers fusionnés, rien n’est écrasé")
                     } else {
-                        tr!("Même disque : c’est instantané.")
+                        tr!("Instantané")
                     });
-                    ui.label(RichText::new(tr!("Un raccourci (jonction) reste à l’ancien emplacement : les programmes qui y écrivent continuent sans rien changer. Ferme d’abord ce qui écrit dedans.")).size(12.0).color(p.muted));
+                    ui.label(RichText::new(tr!("Un raccourci reste à l’ancien emplacement")).size(12.0).color(p.muted));
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new(tr!("Déplacer")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
                             if let Some(hub) = &self.sync.hub {
@@ -819,7 +815,7 @@ impl App {
             Some(SyncWin::ConfirmRemove { folder, label }) => {
                 win(tr!("Arrêter de synchroniser ?")).show(&ctx, |ui| {
                     ui.set_max_width(380.0);
-                    ui.label(tr!("« {nom} » ne sera plus mis à jour avec les autres PC. Rien n’est supprimé : les fichiers restent sur ce PC et sur les autres.", nom = label));
+                    ui.label(tr!("« {nom} » : les fichiers restent sur chaque PC", nom = label));
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new(tr!("Arrêter")).color(Color32::WHITE).strong()).fill(p.del)).clicked() {
                             if let Some(hub) = &self.sync.hub {
@@ -855,7 +851,7 @@ impl App {
             ui.set_max_width(420.0);
             ui.label(tr!("« {appareil} » veut rejoindre ta synchro.", appareil = name));
             ui.label(RichText::new(tr!("Code de l’appareil : {id}", id = req.id)).monospace().size(11.0).color(p.muted));
-            ui.label(RichText::new(tr!("N’accepte que si tu lui as envoyé une invitation.")).size(12.0).color(p.muted));
+            ui.label(RichText::new(tr!("Accepte seulement si tu l’as invité")).size(12.0).color(p.muted));
             ui.add_space(6.0);
             for inv in &invites {
                 if ui.add(egui::Button::new(RichText::new(tr!("Accepter et partager « {nom} »", nom = inv.label)).color(p.on_accent).strong()).fill(p.accent)).clicked() {

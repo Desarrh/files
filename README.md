@@ -87,6 +87,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - **Tabs, several windows, or both** (`⋯` menu → *Open in*): <kbd>Ctrl</kbd>+<kbd>N</kbd> opens a window, drag files from one to the other,
   right-click a tab (or drag it out) to give it its own window. Without tabs, each folder you open gets a window. All windows
   share one process, one index and the same settings
+- <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> reopens a closed tab; <kbd>Ctrl</kbd>+wheel changes the thumbnail size
 - Detailed list (natural sort, date, type, size) or thumbnail grid; a folder's date is that of the newest item inside it (computed in the background); sorting by date mixes files and folders, newest first in Downloads; each folder remembers its sort; preview pane (image, video frame, text/code)
 - <kbd>Space</kbd>: quick look in Lecteur universel when it is installed (toggle in the `⋯` menu), otherwise the
   built-in full-screen preview, arrow keys to flip through files
@@ -103,7 +104,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   and build folders, and `.log` / `.tmp` / `.part` files. Only there while "Recherche dans tous les disques" is on.
 - **Disk-space map** (<kbd>Ctrl</kbd>+<kbd>3</kbd>), WizTree-style: the folder as nested rectangles sized by what they take,
   colored by type; click to dive in, right-click to open, show or send to the recycle bin
-- **Color labels**: right-click → *Color* to tint a file or folder (8 colors readable in both themes); the color
+- **Color labels**: right-click → *Color* to tint a file or folder (8 colors readable in both themes); the icon takes it too, Windows icons included; the color
   follows the item when it is renamed or moved from the app
 - **Your own sidebar**: remove any quick-access entry (defaults included), add folders by right-click or by dragging
   them onto the section title, reorder by dragging, restore the defaults; pinned folders live in **named,
@@ -120,6 +121,8 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - Copy / cut / paste compatible with Windows Explorer's clipboard, drag & drop in, **out to the desktop, Discord, browsers…**
 - Right-click menu with the actions you look for at a glance: rename in the accent color, delete in red
 - Rename (<kbd>F2</kbd>, extension preserved), **batch rename** (pattern `{nom} {n:3} {ext} {date}`, find/replace, regex, conflict preview)
+- **Paste an image or text** from the clipboard: it becomes a `.png` or `.txt` file in the folder (vault secrets are refused)
+- Progress of a copy on the taskbar button, even when the window is minimized
 - **Undo** (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, last 100 steps) for copy, move, rename and batch rename, new folder or file,
   recycle bin, zip, unzip, conversions
 - **File in use?** When something can't be copied, moved, renamed or deleted because another program has it open, Files

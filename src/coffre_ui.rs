@@ -154,7 +154,7 @@ impl App {
         if coffre::FERMER.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.coffre_fermer();
             if coffre::FERME_INACTIF.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                self.toast(tr!("Coffre refermé après {n} min sans activité|Coffre refermé après {n} min sans activité", n = self.s.coffre_minutes), false);
+                self.toast(tr!("Coffre refermé ({n} min)", n = self.s.coffre_minutes), false);
             }
         }
         // texte enregistré (« Ctrl+Maj+L ») relu par le socle : n'importe quelle combinaison, AZERTY compris
@@ -198,7 +198,7 @@ impl App {
                 if retirer {
                     match coffre::desactiver_hello_ouvert() {
                         Ok(()) if reactiver => self.coffre_activer_hello(),
-                        Ok(()) => self.toast(tr!("Windows Hello n’est pas disponible sur ce PC : il est désactivé pour ce coffre, le mot de passe l’ouvre."), false),
+                        Ok(()) => self.toast(tr!("Windows Hello désactivé : indisponible ici"), false),
                         Err(e) => self.coffre.erreur = Some(e),
                     }
                 }
@@ -229,7 +229,7 @@ impl App {
                     self.coffre_modifie();
                 }
             }
-            Resultat::MdpChange(Ok(())) => self.toast(tr!("Mot de passe changé. Réactive Windows Hello si tu l’utilisais."), false),
+            Resultat::MdpChange(Ok(())) => self.toast(tr!("Mot de passe changé, Windows Hello à réactiver"), false),
         }
     }
 
@@ -307,12 +307,11 @@ impl App {
 
     fn coffre_creation(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(tr!("Créer ton coffre")).strong());
-        ui.label(tr!("Un fichier chiffré pour tes notes privées (mots de passe, infos perso) et quelques fichiers."));
         ui.label(RichText::new(self.coffre.chemin.display().to_string()).color(self.pal.muted).size(12.0));
         ui.add_space(6.0);
-        mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Mot de passe (12 caractères au moins)"));
-        let r = mdp_field(ui, &mut self.coffre.mdp2, "coffre.mdp2", tr!("Le même, une 2ᵉ fois"));
-        ui.label(RichText::new(tr!("Sans ce mot de passe, personne ne peut ouvrir le coffre, pas même toi : note-le dans un endroit sûr. Windows Hello pourra ensuite l’ouvrir plus vite.")).color(self.pal.muted).size(12.0));
+        mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Mot de passe (12 caractères min.)"));
+        let r = mdp_field(ui, &mut self.coffre.mdp2, "coffre.mdp2", tr!("Confirmer"));
+        ui.label(RichText::new(tr!("Mot de passe perdu : coffre perdu.")).color(self.pal.muted).size(12.0));
         let busy = self.coffre.travail.is_some();
         let ok = ui.add_enabled(!busy, egui::Button::new(tr!("Créer le coffre"))).clicked() || entree(ui, &r);
         if busy {
@@ -342,9 +341,9 @@ impl App {
         ui.add_space(6.0);
         // Hello prévu mais inutilisable ici, ou ancienne protection : le dire clairement.
         if coffre::hello_ancien(&env) {
-            ui.label(RichText::new(tr!("Windows Hello a changé : ouvre une fois avec le mot de passe, il sera réactivé.")).color(self.pal.muted));
+            ui.label(RichText::new(tr!("Windows Hello a changé : entre le mot de passe")).color(self.pal.muted));
         } else if hello && self.coffre.hello_dispo == Some(false) {
-            ui.label(RichText::new(tr!("Windows Hello n’est pas disponible sur ce PC : utilise le mot de passe.")).color(self.pal.muted));
+            ui.label(RichText::new(tr!("Windows Hello indisponible : utilise le mot de passe")).color(self.pal.muted));
         }
         let lancer_hello = hello && self.coffre.hello_dispo == Some(true) && !busy;
         // Windows Hello est proposé tout de suite, une fois ; ensuite par le bouton.
@@ -399,10 +398,10 @@ impl App {
                     modifie = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr!("Fermer le coffre")).on_hover_text(tr!("Efface la clé et le contenu de la mémoire")).clicked() {
+                    if ui.button(tr!("Verrouiller")).on_hover_text(tr!("Efface tout de la mémoire")).clicked() {
                         fermer = true;
                     }
-                    if ui.button(tr!("Réglages du coffre…")).clicked() {
+                    if ui.button(tr!("Réglages…")).clicked() {
                         self.coffre.reglages = true;
                     }
                 });
@@ -426,7 +425,7 @@ impl App {
                         }
                     }
                     if c.notes.is_empty() {
-                        ui.label(RichText::new(tr!("Aucune note. « + Note » pour commencer.")).color(p.muted));
+                        ui.label(RichText::new(tr!("Aucune note")).color(p.muted));
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new(tr!("FICHIERS")).size(11.0).color(p.muted));
@@ -438,8 +437,8 @@ impl App {
                     }
                     let n = selection.iter().filter(|p| p.is_file()).count();
                     if ui
-                        .add_enabled(n > 0 && self.coffre.travail.is_none(), egui::Button::new(tr!("Ajouter la sélection ({n} fichier)|Ajouter la sélection ({n} fichiers)", n = n)))
-                        .on_hover_text(tr!("Copie les fichiers sélectionnés dans le coffre. L’original reste où il est : supprime-le ensuite si besoin."))
+                        .add_enabled(n > 0 && self.coffre.travail.is_none(), egui::Button::new(tr!("Ajouter la sélection ({n})", n = n)))
+                        .on_hover_text(tr!("L’original reste en place"))
                         .clicked()
                     {
                         ajouter = true;
@@ -450,8 +449,8 @@ impl App {
                 if let Some(i) = self.coffre.fichier.filter(|&i| i < c.fichiers.len()) {
                     ui.label(RichText::new(&c.fichiers[i].nom).strong());
                     ui.label(crate::fsx::human_size(c.fichiers[i].donnees.len() as u64));
-                    ui.label(RichText::new(tr!("Pas d’aperçu : le fichier n’est jamais écrit en clair sur le disque.")).color(p.muted).size(12.0));
-                    if ui.button(tr!("Enregistrer une copie dans le dossier ouvert")).on_hover_text(dossier.display().to_string()).clicked() {
+                    ui.label(RichText::new(tr!("Pas d’aperçu")).color(p.muted).size(12.0));
+                    if ui.button(tr!("Enregistrer une copie")).on_hover_text(dossier.display().to_string()).clicked() {
                         exporter_fichier = Some(i);
                     }
                     if ui.button(tr!("Retirer du coffre")).clicked() {
@@ -493,7 +492,7 @@ impl App {
                                 });
                             }
                             if n.texte.is_empty() {
-                                ui.label(RichText::new(tr!("Note vide : « Modifier » pour écrire.")).color(p.muted));
+                                ui.label(RichText::new(tr!("Vide")).color(p.muted));
                             }
                         }
                     });
@@ -553,7 +552,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(tr!("Refermer après"));
             ui.add(egui::Slider::new(&mut self.s.coffre_minutes, 1..=60).suffix(format!(" {}", tr!("min"))));
-            ui.label(tr!("sans activité (et toujours au verrouillage du PC ou à la mise en veille)"));
+            ui.label(tr!("d’inactivité"));
         });
         self.editeur_raccourcis(ui);
         ui.separator();
@@ -571,12 +570,12 @@ impl App {
                 self.coffre_activer_hello();
             }
         } else {
-            ui.label(RichText::new(tr!("Windows Hello n’est pas configuré sur ce PC (Paramètres > Comptes > Options de connexion) : seul le mot de passe ouvre le coffre.")).color(p.muted));
+            ui.label(RichText::new(tr!("Windows Hello non configuré")).color(p.muted));
         }
         ui.separator();
         ui.label(RichText::new(tr!("Changer le mot de passe")).strong());
-        mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Nouveau mot de passe (12 caractères au moins)"));
-        mdp_field(ui, &mut self.coffre.mdp2, "coffre.mdp2", tr!("Le même, une 2ᵉ fois"));
+        mdp_field(ui, &mut self.coffre.mdp, "coffre.mdp", tr!("Nouveau mot de passe (12 min.)"));
+        mdp_field(ui, &mut self.coffre.mdp2, "coffre.mdp2", tr!("Confirmer"));
         if ui.add_enabled(!busy, egui::Button::new(tr!("Changer le mot de passe"))).clicked() {
             if self.coffre.mdp.chars().count() < 12 {
                 self.coffre.erreur = Some(tr!("Mot de passe trop court : 12 caractères au moins").into());
@@ -590,7 +589,7 @@ impl App {
             }
         }
         ui.separator();
-        if ui.button(tr!("Exporter une copie chiffrée dans le dossier ouvert")).on_hover_text(tr!("Pour une sauvegarde : s’ouvre avec le mot de passe seulement (Windows Hello est lié à ce PC)")).clicked() {
+        if ui.button(tr!("Exporter une copie chiffrée")).on_hover_text(tr!("Dans le dossier ouvert. Mot de passe seulement.")).clicked() {
             let date = chrono::Local::now().format("%Y-%m-%d");
             let dest = libre(&self.tab().path.join(format!("Coffre {date}.{}", coffre::EXT)));
             let r = coffre::ouvert().as_ref().map(|o| o.coffre.exporter(&dest));

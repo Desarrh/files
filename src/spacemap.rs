@@ -289,7 +289,7 @@ impl App {
         let large = ui.available_width() > 860.0 * self.hab.apparence.taille_texte.max(1.0);
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(12.0);
-            chercher = ui.button(tr!("Chercher les doublons")).clicked();
+            chercher = ui.button(tr!("Doublons…")).clicked();
             if large {
                 ui.add_space(6.0);
                 for (k, label) in [(Kind::Other, tr!("Autres")), (Kind::Archive, tr!("Archives, programmes")), (Kind::Audio, "Audio"), (Kind::Video, tr!("Vidéos")), (Kind::Image, "Images"), (Kind::Folder, tr!("Dossiers"))] {
@@ -353,9 +353,10 @@ impl App {
                 let label = if t.nested || h < 32.0 { format!("{}  {}", t.name, fsx::human_size(t.size)) } else { t.name.clone() };
                 let g = socle::ui::trunc(ui, &label, font, text_col, w - 10.0);
                 let y = if t.nested { 1.5 } else { 3.0 };
+                let bas = t.rect.top() + y + g.size().y;
                 painter.galley(pos2(t.rect.left() + 5.0, t.rect.top() + y), g, text_col);
-                if !t.nested && h >= 32.0 {
-                    painter.text(pos2(t.rect.left() + 5.0, t.rect.top() + 18.0), Align2::LEFT_TOP, fsx::human_size(t.size), FontId::proportional(11.0), blend(text_col, fill, 0.15));
+                if !t.nested && h >= 32.0 && bas + 12.0 < t.rect.bottom() {
+                    painter.text(pos2(t.rect.left() + 5.0, bas - 1.0), Align2::LEFT_TOP, fsx::human_size(t.size), FontId::proportional(11.0), blend(text_col, fill, 0.15));
                 }
             }
         }
@@ -391,7 +392,7 @@ impl App {
                 acts.push(Action::ShowInFolder(path.clone()));
                 ui.close();
             }
-            if *is_dir && ui.button(tr!("Chercher les doublons")).clicked() {
+            if *is_dir && ui.button(tr!("Doublons…")).clicked() {
                 acts.push(Action::Doublons(path.clone()));
                 ui.close();
             }

@@ -75,7 +75,7 @@ impl App {
         if crate::recents::is_recents(&self.tab().path) && targets.is_empty() {
             return;
         }
-        if ui.button(tr!("Envoyer par lien…")).on_hover_text(tr!("Un lien à envoyer : la personne télécharge avec un simple navigateur, tant que ce PC est allumé.")).clicked() {
+        if ui.button(tr!("Envoyer par lien…")).on_hover_text(tr!("Téléchargeable depuis un navigateur, PC allumé")).clicked() {
             acts.push(Action::Share(ShareAct::New(targets.to_vec())));
             ui.close();
         }
@@ -148,7 +148,6 @@ impl App {
                     match step {
                         Step::Form => {
                             ui.label(RichText::new(name.as_str()).size(15.0).strong());
-                            ui.label(RichText::new(tr!("La personne télécharge avec un simple navigateur, tant que ce PC est allumé (même explorateur fermé).")).size(12.5).color(p.muted));
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(tr!("Valable :"));
@@ -157,10 +156,10 @@ impl App {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.label(tr!("Mot de passe (facultatif) :"));
+                                ui.label(tr!("Mot de passe :"));
                                 ui.add(egui::TextEdit::singleline(password).password(true).desired_width(180.0));
                             });
-                            ui.label(RichText::new(tr!("Le lien passe par un tunnel Cloudflare (HTTPS) : pratique, mais Cloudflare voit passer le fichier, comme SwissTransfer. Pour les données d’audit, préfère la synchro. Si le PC redémarre, l’adresse change : renvoie le lien depuis « Mes liens ».")).size(12.0).color(p.muted));
+                            ui.label(RichText::new(tr!("Cloudflare voit les fichiers. PC allumé requis.")).size(12.0).color(p.muted));
                             ui.horizontal(|ui| {
                                 if ui.add(egui::Button::new(RichText::new(tr!("Créer le lien")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
                                     let mut sh = Share {
@@ -196,15 +195,14 @@ impl App {
                         Step::Wait => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(tr!("Préparation du lien… (la 1re fois, téléchargement du tunnel : 56 Mo)"));
+                                ui.label(tr!("Préparation…"));
                             });
                         }
                         Step::Link(link) => {
-                            ui.label(RichText::new(tr!("Lien prêt, déjà copié :")).color(p.add));
+                            ui.label(RichText::new(tr!("Lien copié")).color(p.add));
                             ui.add(egui::TextEdit::singleline(&mut link.as_str()).font(egui::TextStyle::Monospace).desired_width(420.0));
                             ui.horizontal(|ui| {
                                 draw_qr(ui, link, 150.0);
-                                ui.label(RichText::new(tr!("Sur un téléphone : scanne ce code avec l’appareil photo.")).size(12.0).color(p.muted));
                             });
                             ui.horizontal(|ui| {
                                 if ui.button(tr!("Copier")).clicked() {
@@ -234,10 +232,10 @@ impl App {
                         Some((list, counts, url)) => {
                             let list: Vec<&Share> = list.iter().filter(|s| s.active()).collect();
                             if list.is_empty() {
-                                ui.label(tr!("Aucun lien en cours. Clic droit sur un fichier → « Envoyer par lien… »."));
+                                ui.label(tr!("Aucun"));
                             }
                             if url.is_empty() && !list.is_empty() {
-                                ui.label(RichText::new(tr!("Tunnel en cours de démarrage : les adresses arrivent dans un instant.")).color(p.muted));
+                                ui.label(RichText::new(tr!("Démarrage…")).color(p.muted));
                             }
                             for s in list {
                                 ui.horizontal(|ui| {

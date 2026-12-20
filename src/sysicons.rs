@@ -4,7 +4,7 @@
 //! fichier. En attendant, l'icône vectorielle de l'app s'affiche : le défilement ne ralentit jamais.
 use crate::fsx::Entry;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use egui::{TextureHandle, TextureOptions};
+use egui::{Color32, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -20,7 +20,7 @@ enum Slot {
 }
 
 pub struct SysIcons {
-    tx: Sender<(String, PathBuf)>,
+    tx: Sender<(String, PathBuf, Option<Color32>)>,
     rx: Receiver<(String, Option<egui::ColorImage>)>,
     cache: HashMap<String, Slot>,
     per_file: usize,
@@ -31,9 +31,24 @@ fn per_file(ext: &str) -> bool {
     matches!(ext, "exe" | "lnk" | "ico" | "url" | "msc" | "appref-ms")
 }
 
+/// Recolore une icône en gardant son relief : les tons moyens deviennent la couleur, les clairs
+/// s'éclaircissent, les foncés s'assombrissent un peu (une icône noire prend aussi la couleur). Un dossier jaune devient un dossier vert.
+pub fn teinter(mut img: egui::ColorImage, c: Color32) -> egui::ColorImage {
+    for p in &mut img.pixels {
+        let [r, g, b, a] = p.to_srgba_unmultiplied();
+        if a == 0 {
+            continue;
+        }
+        let l = (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
+        let t = |v: u8| if l < 0.72 { f32::from(v) * (0.5 + 0.5 * l / 0.72) } else { f32::from(v) + (255.0 - f32::from(v)) * (l - 0.72) / 0.28 * 0.5 };
+        *p = Color32::from_rgba_unmultiplied(t(c.r()) as u8, t(c.g()) as u8, t(c.b()) as u8, a);
+    }
+    img
+}
+
 impl SysIcons {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (tx, req_rx) = unbounded::<(String, PathBuf)>();
+        let (tx, req_rx) = unbounded::<(String, PathBuf, Option<Color32>)>();
         let (res_tx, rx) = unbounded();
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -43,13 +58,17 @@ impl SysIcons {
                 unsafe {
                     let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
                 }
-                while let Ok((key, path)) = req_rx.recv() {
+                while let Ok((key, path, teinte)) = req_rx.recv() {
                     #[cfg(windows)]
                     let img = crate::thumbs::shell_icon(&path, SIZE);
                     #[cfg(not(windows))]
                     let img = {
                         let _ = path;
                         None
+                    };
+                    let img = match (img, teinte) {
+                        (Some(i), Some(c)) => Some(teinter(i, c)),
+                        (i, _) => i,
                     };
                     if res_tx.send((key, img)).is_err() {
                         break;
@@ -71,8 +90,9 @@ impl SysIcons {
         }
     }
 
-    /// Icône Windows de l'élément si elle est prête ; sinon la demande (et `None`).
-    pub fn get(&mut self, e: &Entry) -> Option<TextureHandle> {
+    /// Icône Windows de l'élément si elle est prête ; sinon la demande (et `None`). `teinte` : la
+    /// couleur choisie pour cet élément, gardée comme une icône de plus par type et par couleur.
+    pub fn get(&mut self, e: &Entry, teinte: Option<Color32>) -> Option<TextureHandle> {
         let (key, path) = if e.is_dir {
             // Icône de dossier ordinaire (celle du Bureau ou de Documents est spéciale).
             ("dossier".to_string(), std::env::temp_dir())
@@ -80,6 +100,10 @@ impl SysIcons {
             (format!("fichier:{}", e.path.to_string_lossy().to_lowercase()), e.path.clone())
         } else {
             (format!("ext:{}", e.ext), e.path.clone())
+        };
+        let key = match teinte {
+            Some(c) => format!("{key}|{}", c.to_hex()),
+            None => key,
         };
         match self.cache.get(&key) {
             Some(Slot::Ready(t)) => Some(t.clone()),
@@ -93,7 +117,7 @@ impl SysIcons {
                     }
                 }
                 self.cache.insert(key.clone(), Slot::Pending);
-                let _ = self.tx.send((key, path));
+                let _ = self.tx.send((key, path, teinte));
                 None
             }
         }
@@ -101,6 +125,9 @@ impl SysIcons {
 
     /// Un fichier a changé : son icône propre (exe, raccourci…) est peut-être différente.
     pub fn invalidate(&mut self, path: &std::path::Path) {
-        self.cache.remove(&format!("fichier:{}", path.to_string_lossy().to_lowercase()));
+        if self.per_file > 0 {
+            let cle = format!("fichier:{}", path.to_string_lossy().to_lowercase());
+            self.cache.retain(|k, _| k.strip_prefix(&cle).is_none_or(|reste| !reste.is_empty() && !reste.starts_with('|')));
+        }
     }
 }

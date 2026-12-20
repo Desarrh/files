@@ -172,7 +172,7 @@ impl App {
                 if total > 0 {
                     let w = (ui.available_width() * 0.4).min(220.0);
                     ui.add(egui::ProgressBar::new(faits as f32 / total as f32).desired_width(w).desired_height(8.0));
-                    ui.add(egui::Label::new(muet(tr!("comparaison : {fait} sur {total}", fait = fsx::human_size(faits), total = fsx::human_size(total)))).truncate());
+                    ui.add(egui::Label::new(muet(tr!("{fait} / {total}", fait = fsx::human_size(faits), total = fsx::human_size(total)))).truncate());
                 } else {
                     ui.spinner();
                     ui.add(egui::Label::new(muet(tr!("lecture des dossiers… {fichiers}", fichiers = fichiers))).truncate());
@@ -193,7 +193,7 @@ impl App {
                 ajouter(tr!("recherche arrêtée").into());
             }
             if pr.limite.load(Relaxed) {
-                ajouter(tr!("trop de fichiers, les derniers n’ont pas été vus").into());
+                ajouter(tr!("liste incomplète").into());
             }
             for (v, t) in [
                 (pr.en_ligne.load(Relaxed), tr!("{n} en ligne seulement, ignoré|{n} en ligne seulement, ignorés", n = pr.en_ligne.load(Relaxed))),
@@ -210,7 +210,7 @@ impl App {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(n > 0, |ui| {
-                ui.menu_button(tr!("Choisir quoi garder"), |ui| {
+                ui.menu_button(tr!("Garder…"), |ui| {
                     if ui.button(tr!("Garder le plus ancien")).clicked() {
                         d.garder(Garder::Ancien);
                         ui.close();
@@ -237,7 +237,7 @@ impl App {
                 });
             });
             let (n, octets) = d.coches;
-            let texte = if n == 0 { tr!("Mettre à la Corbeille").to_string() } else { tr!("Mettre à la Corbeille ({n} · {taille})", n = n, taille = fsx::human_size(octets)) };
+            let texte = if n == 0 { tr!("Mettre à la Corbeille").to_string() } else { tr!("Corbeille ({n} · {taille})", n = n, taille = fsx::human_size(octets)) };
             let b = egui::Button::new(RichText::new(texte).color(if n > 0 { self.sur_rouge() } else { p.muted })).fill(if n > 0 { p.del } else { p.soft });
             if ui.add_enabled(n > 0, b).clicked() {
                 self.confirm = Some(Confirm::Doublons { lots: d.lots(), n, octets });
@@ -245,7 +245,7 @@ impl App {
             let mut tout = d.tout;
             if ui
                 .checkbox(&mut tout, tr!("Programmes et code"))
-                .on_hover_text(tr!("Cherche aussi dans Program Files, AppData, .git, node_modules, target… Supprimer une copie là-dedans peut casser une appli. Les dossiers de Windows restent exclus."))
+                .on_hover_text(tr!("Aussi Program Files, AppData, .git… Y supprimer peut casser une appli."))
                 .changed()
             {
                 *relancer = Some(tout);
@@ -257,7 +257,7 @@ impl App {
         let p = self.pal;
         if d.groupes.is_empty() {
             let c = ui.available_rect_before_wrap().center();
-            let t = if finie { tr!("Aucun fichier en double") } else { tr!("Recherche en cours…") };
+            let t = if finie { tr!("Aucun") } else { tr!("Recherche…") };
             ui.painter().text(c, Align2::CENTER_CENTER, t, FontId::proportional(15.0), p.muted);
             return;
         }

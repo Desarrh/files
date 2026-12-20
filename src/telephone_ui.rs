@@ -28,7 +28,7 @@ impl App {
         // (mode test : 127.0.0.1 seulement, aucune demande du pare-feu — règle n° 0)
         let ip = if socle::testmode::enabled() { Some(std::net::Ipv4Addr::LOCALHOST) } else { telephone::ip_locale() };
         let serveur = match ip {
-            None => Err(tr!("Pas de réseau local : connecte ce PC au Wi-Fi ou à la box, comme le téléphone.").to_string()),
+            None => Err(tr!("Pas de réseau local").to_string()),
             Some(ip) => telephone::demarrer(mode.clone(), ip, Some(self.ctx.clone())).map_err(|e| tr!("Lien impossible : {e}", e = e)),
         };
         self.telephone = Some(TelWin { mode, serveur, journal: Vec::new() });
@@ -73,11 +73,11 @@ impl App {
                         ui.label(RichText::new(e.as_str()).color(p.del));
                     }
                     Ok(s) if Instant::now() >= s.fin => {
-                        ui.label(tr!("Le lien a expiré (15 min)."));
+                        ui.label(tr!("Lien expiré"));
                         nouveau = ui.button(tr!("Nouveau lien")).clicked();
                     }
                     Ok(s) => {
-                        ui.label(RichText::new(tr!("Scanne ce code avec l’appareil photo du téléphone, connecté au même Wi-Fi que ce PC.")).color(p.muted).size(12.5));
+                        ui.label(RichText::new(tr!("Même Wi-Fi que ce PC")).color(p.muted).size(12.5)).on_hover_text(tr!("Si Windows le demande, autorise Files sur les réseaux privés"));
                         ui.vertical_centered(|ui| crate::partage_ui::draw_qr(ui, &s.url, 220.0));
                         ui.horizontal(|ui| {
                             ui.add(egui::Label::new(RichText::new(s.url.as_str()).monospace().size(12.0)).selectable(true).wrap());
@@ -89,11 +89,6 @@ impl App {
                             let reste = s.fin.saturating_duration_since(Instant::now()).as_secs().div_ceil(60);
                             ui.label(RichText::new(tr!("Expire dans {n} min", n = reste)).color(p.muted).size(12.0));
                         });
-                        ui.label(
-                            RichText::new(tr!("La première fois, Windows demande d’autoriser Files sur le réseau : accepte pour les réseaux privés, sinon le téléphone ne pourra pas se connecter. Rien ne passe par Internet."))
-                                .color(p.muted)
-                                .size(11.5),
-                        );
                         ctx.request_repaint_after(Duration::from_secs(1));
                     }
                 }
@@ -101,7 +96,7 @@ impl App {
                     ui.label(RichText::new(l.as_str()).size(12.0).color(if *err { p.del } else { p.text }));
                 }
                 ui.add_space(4.0);
-                fermer = ui.button(tr!("Fermer (le lien s’arrête)")).clicked();
+                fermer = ui.button(tr!("Arrêter")).clicked();
             });
         if nouveau {
             let mode = w.mode.clone();

@@ -62,6 +62,8 @@ pub struct Settings {
     /// Tri choisi pour chaque dossier (chemin en minuscules).
     pub sorts: HashMap<String, (Sort, bool)>,
     pub window: Option<(f32, f32)>,
+    /// Taille des vignettes de la grille (1 = normale), réglée par Ctrl+molette.
+    pub vignettes: f32,
     /// Ouvrir en onglets, en fenêtres, ou les deux au choix (jamais aucun des deux).
     pub onglets: bool,
     pub plusieurs_fenetres: bool,
@@ -118,6 +120,7 @@ impl Default for Settings {
             asc: true,
             sorts: HashMap::new(),
             window: None,
+            vignettes: 1.0,
             onglets: true,
             plusieurs_fenetres: true,
             fenetres: vec![],
@@ -448,6 +451,8 @@ pub enum Action {
     NewTab(PathBuf),
     /// Nouvelle fenêtre sur ce dossier (vide : le dossier affiché).
     NewWindow(PathBuf),
+    /// Rouvrir le dernier onglet fermé.
+    ReopenTab,
     /// Sortir cet onglet dans sa propre fenêtre.
     DetacherOnglet(usize),
     CloseTab(usize),
@@ -709,6 +714,8 @@ pub struct App {
     pub demandes_fenetres: Vec<DemandeFenetre>,
     /// Ctrl+W sur le dernier onglet : fermer la fenêtre (si elle n'est pas la seule).
     pub fermer: bool,
+    /// Onglets fermés (dossier, place), du plus ancien au plus récent.
+    onglets_fermes: Vec<(PathBuf, usize)>,
     /// Synchro activée ou coupée depuis une autre fenêtre que la première.
     pub sync_demandee: Option<bool>,
     /// Les réglages ont changé depuis le dernier `changements`.
@@ -957,6 +964,7 @@ impl App {
             principale: premiere.is_none(),
             demandes_fenetres: vec![],
             fermer: false,
+            onglets_fermes: vec![],
             sync_demandee: None,
             reglages_touches: false,
             hab,
@@ -2560,6 +2568,9 @@ impl App {
                     acts.push(Action::Copy(cut));
                 }
             }
+            if i.consume_key(M::COMMAND | M::SHIFT, Key::T) {
+                acts.push(Action::ReopenTab);
+            }
             if i.consume_key(M::COMMAND, Key::T) {
                 acts.push(Action::NewTab(PathBuf::new()));
             }
@@ -2797,7 +2808,27 @@ impl App {
             Action::DetacherOnglet(i) => {
                 if let Some(p) = self.tabs.get(i).map(|t| t.path.clone()).filter(|_| self.tabs.len() > 1) {
                     self.apply(Action::CloseTab(i));
+                    self.onglets_fermes.pop(); // (pas fermé : il continue ailleurs)
                     self.ouvrir_a_part(p, None, true);
+                }
+            }
+            Action::ReopenTab => {
+                // (un dossier supprimé depuis est passé)
+                while let Some((p, i)) = self.onglets_fermes.pop() {
+                    if !p.is_dir() && !crate::recents::is_recents(&p) {
+                        continue;
+                    }
+                    if !self.s.onglets {
+                        self.ouvrir_a_part(p, None, true);
+                        return;
+                    }
+                    let fin = self.add_tab(p);
+                    // à sa place d'avant (double volet : à la fin, les volets gardent leurs onglets)
+                    let i = if self.split_other.is_none() { i.min(fin) } else { fin };
+                    let t = self.tabs.remove(fin);
+                    self.tabs.insert(i, t);
+                    self.active = i;
+                    return;
                 }
             }
             Action::NewTab(p) => {
@@ -2816,6 +2847,10 @@ impl App {
                 }
                 if self.tabs.len() > 1 && i < self.tabs.len() {
                     let t = self.tabs.remove(i);
+                    self.onglets_fermes.push((t.path.clone(), i));
+                    if self.onglets_fermes.len() > 20 {
+                        self.onglets_fermes.remove(0);
+                    }
                     if let Some(s) = t.search {
                         s.cancel.store(true, Ordering::Relaxed);
                     }
@@ -2858,7 +2893,7 @@ impl App {
             Action::Coffre(p) => self.coffre_montrer(p),
             Action::SetBackground(p) => {
                 self.hab.utiliser(&self.ctx, p);
-                self.toast(tr!("Fond changé (Apparence pour le régler)"), false);
+                self.toast(tr!("Fond changé"), false);
             }
             Action::Open(p) => {
                 use crate::viewer::{Destination, Lancement};
@@ -2930,22 +2965,23 @@ impl App {
                 #[cfg(windows)]
                 winx::set_files(&sel, cut);
                 let msg = if cut {
-                    tr!("{n} élément coupé — Ctrl+V pour coller|{n} éléments coupés — Ctrl+V pour coller", n = sel.len())
+                    tr!("{n} élément coupé|{n} éléments coupés", n = sel.len())
                 } else {
-                    tr!("{n} élément copié — Ctrl+V pour coller|{n} éléments copiés — Ctrl+V pour coller", n = sel.len())
+                    tr!("{n} élément copié|{n} éléments copiés", n = sel.len())
                 };
                 self.toast(msg, false);
             }
             Action::Paste(dst) => {
                 if crate::recents::is_recents(&dst) {
-                    self.toast(tr!("« Récents » n’est pas un vrai dossier : colle dans un dossier"), true);
+                    self.toast(tr!("Impossible dans « Récents »"), true);
                     return;
                 }
-                #[cfg(windows)]
-                if let Some((files, cut)) = winx::get_files() {
-                    if files.is_empty() {
-                        return;
-                    }
+                // Pas de fichiers : une image ou du texte devient un fichier.
+                let Some((files, cut)) = winx::get_files().filter(|f| !f.0.is_empty()) else {
+                    self.ops.submit(Op::Coller(dst));
+                    return;
+                };
+                {
                     if cut {
                         self.ops.submit(Op::Move { srcs: files, dst });
                         // Après un « couper », le presse-papiers ne doit plus resservir
@@ -3013,7 +3049,7 @@ impl App {
                 let folder = matches!(a, Action::NewFolder);
                 let dir = self.tab().path.clone();
                 if crate::recents::is_recents(&dir) {
-                    self.toast(tr!("« Récents » n’est pas un vrai dossier : rien ne peut y être créé"), true);
+                    self.toast(tr!("Impossible dans « Récents »"), true);
                     return;
                 }
                 let p = fsx::unique_name(&dir, if folder { tr!("Nouveau dossier") } else { tr!("Nouveau fichier.txt") });
@@ -3263,14 +3299,14 @@ impl App {
             Action::ClaudeHere(p) => {
                 let dir = if p.is_dir() { p } else { p.parent().map(|x| x.to_path_buf()).unwrap_or(p) };
                 if winx::open_claude_code(&dir, None) {
-                    self.toast(tr!("Nouvelle session Claude Code ouverte dans l’app Claude"), false);
+                    self.toast(tr!("Claude Code ouvert"), false);
                 } else {
-                    self.toast(tr!("App Claude introuvable : Claude Code lancé dans un terminal"), false);
+                    self.toast(tr!("Claude Code ouvert dans un terminal"), false);
                 }
             }
             Action::CopierDemande(t) => {
                 self.ctx.copy_text(t);
-                self.toast(tr!("Demande copiée : colle-la dans ton agent"), false);
+                self.toast(tr!("Demande copiée"), false);
             }
             Action::ClaudeDemande(dir, t) => {
                 // (toujours copiée aussi : une longue demande ne tient pas dans un lien)
@@ -3280,7 +3316,7 @@ impl App {
                 }
                 let dedans = winx::claude_url(&dir, Some(&t)).contains("&q=");
                 let app = winx::open_claude_code(&dir, Some(&t));
-                self.toast(if app && dedans { tr!("Demande écrite dans Claude Code : relis-la, puis envoie") } else { tr!("Claude Code s’ouvre : colle la demande avec Ctrl+V") }, false);
+                self.toast(if app && dedans { tr!("Demande prête dans Claude Code") } else { tr!("Demande copiée : Ctrl+V dans Claude Code") }, false);
             }
             Action::NativeMenu(v) => self.native_menu = Some(v),
             Action::CheckUpdate => {
@@ -3355,18 +3391,18 @@ impl App {
     pub fn set_default_explorer(&mut self, on: bool) {
         // Lancé depuis une app empaquetée : le registre écrit serait celui de son conteneur.
         if winx::virtualized() {
-            self.toast(tr!("Files a été lancé depuis une autre app (conteneur) : relance-le depuis le menu Démarrer pour changer ce réglage"), true);
+            self.toast(tr!("Relance Files depuis le menu Démarrer d’abord"), true);
             self.is_default = winx::default_explorer::is_enabled();
             return;
         }
         if on {
             match winx::default_explorer::enable() {
-                Ok(()) => self.toast(tr!("Files est maintenant l’explorateur par défaut (Win+E, dossiers)"), false),
+                Ok(()) => self.toast(tr!("Files est l’explorateur par défaut"), false),
                 Err(e) => self.toast(tr!("Impossible d’en faire l’explorateur par défaut : {e}", e = e), true),
             }
         } else {
             winx::default_explorer::disable();
-            self.toast(tr!("L’Explorateur Windows est de nouveau l’explorateur par défaut"), false);
+            self.toast(tr!("Explorateur Windows rétabli"), false);
         }
         self.is_default = winx::default_explorer::is_enabled();
     }

@@ -159,7 +159,7 @@ impl App {
             if let Some(s) = rq.saisie.as_mut().filter(|s| s.root == root) {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(s.lieu()).monospace().size(12.0).color(p.accent)).truncate());
-                let r = ui.add(egui::TextEdit::multiline(&mut s.texte).id(egui::Id::new("remarque")).hint_text(tr!("Ta remarque sur ces lignes")).desired_rows(2).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::multiline(&mut s.texte).id(egui::Id::new("remarque")).hint_text(tr!("Ta remarque")).desired_rows(2).desired_width(f32::INFINITY));
                 if std::mem::take(&mut rq.frais) {
                     r.request_focus();
                 }
@@ -179,7 +179,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     let b = egui::Button::new(RichText::new(tr!("Copier comme demande")).color(p.on_accent).strong()).fill(p.accent);
-                    let (copier, ouvrir) = (ui.add(b).clicked(), ui.button(tr!("Ouvrir Claude Code ici")).on_hover_text(tr!("Nouvelle session sur ce dépôt, demande déjà écrite : il ne reste qu’à l’envoyer")).clicked());
+                    let (copier, ouvrir) = (ui.add(b).clicked(), ui.button(tr!("Claude Code ici")).on_hover_text(tr!("Avec la demande déjà écrite")).clicked());
                     if copier || ouvrir {
                         rq.valider();
                         let texte = demande(&root, &rq.liste);

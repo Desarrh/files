@@ -11,6 +11,8 @@ use std::time::SystemTime;
 pub enum Op {
     Copy { srcs: Vec<PathBuf>, dst: PathBuf },
     Move { srcs: Vec<PathBuf>, dst: PathBuf },
+    /// Image ou texte du presse-papiers, enregistré dans ce dossier.
+    Coller(PathBuf),
     /// Reprise d'une copie : ces fichiers-là, à ces places-là (source, destination).
     CopyTo(Vec<(PathBuf, PathBuf)>),
     Trash(Vec<PathBuf>),
@@ -57,6 +59,7 @@ impl Op {
     fn label(&self) -> &'static str {
         match self {
             Op::Copy { .. } | Op::CopyTo(_) => tr!("Copie"),
+            Op::Coller(_) => tr!("Collage"),
             Op::Move { .. } => tr!("Déplacement"),
             Op::Trash(_) | Op::Doublons(_) => tr!("Mise à la corbeille"),
             Op::Delete(_) => tr!("Suppression"),
@@ -80,6 +83,8 @@ pub struct Ops {
     tx: Sender<(Op, crate::occupe::Occupe)>,
     pub rx: Receiver<OpEvent>,
     pub cancel: Arc<AtomicBool>,
+    /// Fenêtre dont le bouton de la barre des tâches montre l'avancement (0 : aucune).
+    pub hwnd: Arc<std::sync::atomic::AtomicIsize>,
 }
 
 impl Ops {
@@ -88,15 +93,21 @@ impl Ops {
         let (ev_tx, rx) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
+        let hwnd: Arc<std::sync::atomic::AtomicIsize> = Default::default();
+        let h2 = hwnd.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            // (depuis ce fil : la barre avance aussi quand la fenêtre est réduite)
+            let mut barre = crate::winx::BarreTaches::default();
             while let Ok((op, _occupe)) = op_rx.recv() {
                 c2.store(false, Ordering::Relaxed);
-                run(op, &ev_tx, &c2, &ctx);
+                let barre = std::cell::RefCell::new(&mut barre);
+                run(op, &ev_tx, &c2, &ctx, &|done, total| barre.borrow_mut().avancer(h2.load(Ordering::Relaxed), done, total));
+                barre.borrow_mut().finir(h2.load(Ordering::Relaxed));
                 ctx.request_repaint();
             }
         });
-        Ops { tx, rx, cancel }
+        Ops { tx, rx, cancel, hwnd }
     }
 
     pub fn submit(&self, op: Op) {
@@ -108,7 +119,27 @@ fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
+/// Contenu du presse-papiers qui n'est pas un fichier.
+pub enum Colle {
+    Image(image::RgbaImage),
+    Texte(String),
+}
+
+/// Enregistre dans `dst`, sous un nom libre.
+pub fn enregistrer_colle(dst: &Path, c: Colle) -> Result<PathBuf, String> {
+    let nom = match &c {
+        Colle::Image(_) => tr!("Image collée.png"),
+        Colle::Texte(_) => tr!("Texte collé.txt"),
+    };
+    let p = unique_name(dst, nom);
+    match c {
+        Colle::Image(i) => i.save(&p).map_err(|e| e.to_string())?,
+        Colle::Texte(t) => std::fs::write(&p, t).map_err(|e| e.to_string())?,
+    }
+    Ok(p)
+}
+
+fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, barre: &dyn Fn(usize, usize)) {
     let label = op.label();
     let mut errors = Vec::new();
     let mut touched = Vec::new();
@@ -119,6 +150,7 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
     let mut sur = false; // (Windows l'a dit ; sinon, seulement si un programme est trouvé)
     let mut reprise: Option<Op> = None;
     let progress = |done: usize, total: usize, cur: &Path| {
+        barre(done, total);
         let _ = ev.send(OpEvent::Progress { label, done, total, current: name_of(cur) });
         ctx.request_repaint();
     };
@@ -165,6 +197,13 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context) {
                 reprise = Some(Op::CopyTo(rates));
             }
         }
+        Op::Coller(dst) => match crate::winx::lire_colle().and_then(|c| enregistrer_colle(&dst, c)) {
+            Ok(p) => {
+                touched.push(p.clone());
+                undo = Some(Undo::Created(vec![p]));
+            }
+            Err(e) => errors.push(e),
+        },
         Op::CopyTo(paires) => {
             let total = paires.len();
             let (mut created, mut rates) = (Vec::new(), Vec::new());

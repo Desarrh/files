@@ -4424,3 +4424,219 @@ fn capture_vague3() {
     }
     let _ = std::fs::remove_dir_all(base);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Vague 4 : icônes colorées, textes courts, onglet rouvert, coller
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn icone_teintee() {
+    let jaune = egui::Color32::from_rgb(0xFF, 0xD0, 0x60);
+    let img = egui::ColorImage::new([3, 1], vec![jaune, egui::Color32::from_rgb(0x80, 0x60, 0x20), egui::Color32::TRANSPARENT]);
+    let vert = egui::Color32::from_rgb(0x2F, 0x7D, 0x3B);
+    let t = crate::sysicons::teinter(img, vert);
+    let (a, b) = (t.pixels[0], t.pixels[1]);
+    assert!(a.g() > a.r() && a.g() > a.b() && b.g() > b.r(), "vert partout : {a:?} {b:?}");
+    assert!(a.g() > b.g(), "le relief reste");
+    assert_eq!(t.pixels[2], egui::Color32::TRANSPARENT);
+}
+
+#[test]
+fn coller_image_et_texte() {
+    use crate::ops::{Colle, enregistrer_colle};
+    let d = tmpdir("coller");
+    let a = enregistrer_colle(&d, Colle::Texte("été\r\n".into())).unwrap();
+    let b = enregistrer_colle(&d, Colle::Texte("deux".into())).unwrap();
+    assert!(a != b && std::fs::read_to_string(&a).unwrap() == "été\r\n", "jamais d'écrasement");
+    let i = enregistrer_colle(&d, Colle::Image(image::RgbaImage::from_pixel(4, 3, image::Rgba([1, 2, 3, 255])))).unwrap();
+    assert_eq!(image::open(&i).unwrap().to_rgba8().dimensions(), (4, 3));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn onglet_ferme_rouvert_a_sa_place() {
+    use crate::app::Action;
+    let d = tmpdir("rouvrir");
+    for n in ["a", "b", "c"] {
+        std::fs::create_dir_all(d.join(n)).unwrap();
+    }
+    let s = crate::app::Settings { tabs: ["a", "b", "c"].iter().map(|n| d.join(n)).collect(), global_index: false, folder_sizes: false, ..Default::default() };
+    let ctx = egui::Context::default();
+    let mut app = crate::app::App::new(&ctx, s);
+    let noms = |a: &crate::app::App| a.tabs.iter().map(|t| t.title()).collect::<Vec<_>>();
+    app.apply(Action::CloseTab(1));
+    app.apply(Action::CloseTab(0));
+    assert_eq!(noms(&app), ["c"]);
+    // au clavier : Ctrl+Maj+T, et non Ctrl+T
+    let m = egui::Modifiers::COMMAND | egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+    image_avec(&ctx, &mut app, vec![egui::Event::ModifiersChanged(m), egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: m }]);
+    assert_eq!((noms(&app), app.active), (vec!["a".to_string(), "c".into()], 0));
+    app.apply(Action::ReopenTab);
+    assert_eq!((noms(&app), app.active), (vec!["a".to_string(), "b".into(), "c".into()], 1));
+    app.apply(Action::ReopenTab); // plus rien : sans effet
+    assert_eq!(app.tabs.len(), 3);
+    // dossier disparu : passé
+    app.apply(Action::CloseTab(2));
+    app.apply(Action::CloseTab(1));
+    std::fs::remove_dir(d.join("b")).unwrap();
+    app.apply(Action::ReopenTab);
+    assert_eq!(noms(&app), ["a", "c"]);
+    drop(app);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Ctrl+molette : vignettes plus grandes, moins de colonnes ; borné.
+#[test]
+fn vignettes_a_la_molette() {
+    let d = tmpdir("vignettes");
+    for i in 0..30 {
+        std::fs::write(d.join(format!("{i}.txt")), b"x").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let s = crate::app::Settings { tabs: vec![d.clone()], grid: true, global_index: false, folder_sizes: false, ..Default::default() };
+    let mut app = crate::app::App::new(&ctx, s);
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 30);
+    let colonnes = || ctx.data(|d| d.get_temp::<usize>(egui::Id::new("grid_cols"))).unwrap();
+    image_avec(&ctx, &mut app, vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0))]);
+    let avant = colonnes();
+    image_avec(&ctx, &mut app, vec![egui::Event::Zoom(1.6)]);
+    image_avec(&ctx, &mut app, vec![]);
+    assert!(colonnes() < avant && app.s.vignettes > 1.5, "{avant} → {}", colonnes());
+    for _ in 0..20 {
+        image_avec(&ctx, &mut app, vec![egui::Event::Zoom(0.5)]);
+    }
+    assert!((app.s.vignettes - 0.6).abs() < 0.01);
+    drop(app);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Fenêtre la plus étroite et fenêtre moyenne, français et anglais : aucun texte n'en recouvre un autre.
+#[test]
+fn rien_ne_se_chevauche() {
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let (base, depot) = depot_arbres("chevauche");
+    std::fs::write(depot.join("src").join("un fichier au nom vraiment très long pour voir.rs"), "x\n").unwrap();
+    let mut fautes = Vec::new();
+    for (w, texte) in [(crate::MIN_W, 1.0f32), (crate::MIN_W, 1.3), (800.0, 1.0), (1000.0, 1.0)] {
+        for vue in ["liste", "grille", "carte", "dev", "double", "filtre"] {
+            let ctx = egui::Context::default();
+            let mut s = crate::app::Settings { tabs: vec![depot.clone(), base.clone()], grid: vue == "grille", space_map: vue == "carte", dev: vue == "dev", global_index: false, ..Default::default() };
+            s.apparence.taille_texte = texte;
+            let mut app = crate::app::App::new(&ctx, s);
+            if vue == "double" {
+                app.apply(crate::app::Action::ToggleSplit);
+            }
+            if vue == "filtre" {
+                app.tabs[0].filter = "type:code size:>1".into();
+            }
+            let mut formes = Vec::new();
+            let debut = std::time::Instant::now();
+            let mut n = 0;
+            while n < 12 || (debut.elapsed().as_millis() < 900 && vue == "dev") {
+                n += 1;
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    app.tick();
+                    app.draw(ui);
+                    app.apply_actions();
+                });
+                out.textures_delta.clear();
+                formes = out.shapes;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            let mut v: Vec<(String, egui::Rect)> = Vec::new();
+            for c in &formes {
+                let mut t = Vec::new();
+                textes_peints(&c.shape, &mut t);
+                v.extend(t.into_iter().filter(|x| !x.0.trim().is_empty()).map(|(t, r)| (t, r.intersect(c.clip_rect))).filter(|x| x.1.width() > 1.0 && x.1.height() > 1.0));
+            }
+            for (i, a) in v.iter().enumerate() {
+                for b in &v[i + 1..] {
+                    let r = a.1.intersect(b.1);
+                    // (deux lignes serrées se touchent de quelques points : leurs lettres, non)
+                    if r.width() > 2.0 && r.height() > 6.0 {
+                        fautes.push(format!("{vue} {w} ×{texte} : « {} » sur « {} » ({:.0}×{:.0})", a.0, b.0, r.width(), r.height()));
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+    assert!(fautes.is_empty(), "{}", fautes.join("\n"));
+}
+
+/// Captures de la vague 4. `CAPTURE_DIR=… [CAPTURE_LANG=en] [CAPTURE_VUE=…] cargo test capture_vague4 -- --ignored`
+#[test]
+#[ignore]
+fn capture_vague4() {
+    use crate::app::{Action, Settings};
+    let outdir = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    if let Ok(image) = std::env::var("FOND") {
+        use socle::theme::bureau::{Ajustement, Bureau, EcranBureau, RectI, imposer};
+        imposer(Some(Bureau { ecrans: vec![EcranBureau { rect: RectI::new(0, 0, 2560, 1440), image: Some(image.into()) }], mode: Ajustement::Remplir, couleur: 0 }));
+    }
+    let voulu = std::env::var("CAPTURE_VUE").unwrap_or_default();
+    let langue = std::env::var("CAPTURE_LANG").unwrap_or_default();
+    let base = tmpdir("vague4").join("Dev").join("Projets");
+    let d = base.join("Mes projets");
+    for n in ["Boutique", "Jeu", "Factures", "Photos", "Musique", "Archives"] {
+        std::fs::create_dir_all(d.join(n)).unwrap();
+        std::fs::write(d.join(n).join("a.txt"), vec![b'x'; 9000]).unwrap();
+    }
+    for n in ["Budget 2026.xlsx", "Rapport annuel.pdf", "notes.txt", "maquette.html", "Présentation.pptx"] {
+        std::fs::write(d.join(n), vec![b'x'; 42_000]).unwrap();
+        set_age(&d.join(n), 400);
+    }
+    let couleurs = [("Boutique", 2u8), ("Jeu", 6), ("Factures", 4), ("Photos", 8), ("Budget 2026.xlsx", 4), ("notes.txt", 1), ("Rapport annuel.pdf", 7)];
+    for sombre in [true, false] {
+        let nom = |v: &str| outdir.join(format!("files-{v}-{}{}.png", if sombre { "sombre" } else { "clair" }, if langue == "en" { "-en" } else { "" }));
+        let base_s = || Settings {
+            dark: Some(sombre),
+            global_index: false,
+            tabs: vec![d.clone()],
+            quick_custom: Some(["Boutique", "Jeu", "Factures", "Musique"].iter().map(|n| crate::places::QuickItem { name: n.to_string(), path: d.join(n) }).collect()),
+            colors: couleurs.iter().map(|(n, c)| (crate::places::color_key(&d.join(n)), *c)).collect(),
+            ..Default::default()
+        };
+        let pret = |app: &crate::app::App| !app.tab().loading && app.sizes.map.len() > 4;
+        let fait = |v: &str| voulu.is_empty() || voulu == v;
+        // (icônes Windows : lues par le Shell sur un fil, quelques images de plus)
+        let lent = std::cell::Cell::new(0);
+        for (v, windows_icons, grid) in [("couleurs-liste", false, false), ("couleurs-grille", false, true), ("couleurs-windows-liste", true, false), ("couleurs-windows-grille", true, true)] {
+            if fait(v) {
+                lent.set(0);
+                capture_png(&nom(v), Settings { windows_icons, grid, ..base_s() }, 1280, 760, |_, n| lent.set(n), |app| pret(app) && lent.get() > 60);
+            }
+        }
+        if fait("etroit") {
+            capture_png(&nom("etroit"), base_s(), 640, 600, |_, _| {}, pret);
+        }
+        if fait("menu") {
+            capture_png(&nom("menu"), base_s(), 1280, 860, |app, n| {
+                if let Some(pos) = places(&app.ctx, "plus").last().map(|r| r.center()) {
+                    let clic = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    *CAPTURE_EVENTS.lock().unwrap() = match n { 4 => vec![egui::Event::PointerMoved(pos)], 5 => vec![clic(true)], 6 => vec![clic(false)], _ => vec![] };
+                }
+            }, pret);
+        }
+        if fait("clic-droit") {
+            capture_png(&nom("clic-droit"), base_s(), 1280, 860, |app, n| {
+                if let Some(r) = places(&app.ctx, "ligne").first().copied() {
+                    let pos = r.min + egui::vec2(140.0, 12.0);
+                    let clic = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+                    *CAPTURE_EVENTS.lock().unwrap() = match n { 4 => vec![egui::Event::PointerMoved(pos)], 5 => vec![clic(true)], 6 => vec![clic(false)], _ => vec![] };
+                }
+            }, pret);
+        }
+        if fait("envoi") {
+            capture_png(&nom("envoi"), base_s(), 1000, 640, |app, n| if n == 3 { app.apply(Action::Share(crate::partage_ui::ShareAct::New(vec![d.join("Rapport annuel.pdf")]))) }, pret);
+        }
+        if fait("supprimer") {
+            capture_png(&nom("supprimer"), base_s(), 1000, 640, |app, n| if n == 3 { app.confirm = Some(crate::app::Confirm::Delete(vec![d.join("notes.txt"), d.join("Jeu")])) }, pret);
+        }
+        if fait("aller-a") {
+            capture_png(&nom("aller-a"), base_s(), 1000, 640, |app, n| if n == 3 { app.apply(Action::OpenGoto) }, pret);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
