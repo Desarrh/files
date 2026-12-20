@@ -601,13 +601,13 @@ pub fn open_claude_code(dir: &Path, demande: Option<&str>) -> bool {
     if open::that_detached(&url).is_ok() {
         return true;
     }
-    let wt = std::process::Command::new("wt.exe")
+    let wt = std::process::Command::new("wt.exe") // fenêtre voulue
         .arg("-d")
         .arg(dir)
         .args(["powershell.exe", "-NoExit", "-Command", "claude"])
         .spawn();
     if wt.is_err() {
-        let _ = std::process::Command::new("powershell.exe").args(["-NoExit", "-Command", "claude"]).current_dir(dir).spawn();
+        let _ = std::process::Command::new("powershell.exe").args(["-NoExit", "-Command", "claude"]).current_dir(dir).spawn(); // fenêtre voulue
     }
     false
 }
@@ -699,7 +699,10 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-fn hidden_cmd(prog: &str) -> std::process::Command {
+/// Programme lancé sans console : sinon Windows en ouvre une, visible, qui peut prendre le focus
+/// (et sortir d'un jeu en plein écran). Sans effet sur un programme à fenêtre. À utiliser partout,
+/// tests compris (vérifié par `tests::lancements_sans_console`).
+pub fn hidden_cmd(prog: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut c = std::process::Command::new(prog);
     #[cfg(windows)]
     {
@@ -741,7 +744,7 @@ pub fn default_browser() -> Option<std::path::PathBuf> {
 /// Ouvre une page web enregistrée dans le navigateur par défaut. `false` : navigateur introuvable.
 pub fn open_in_browser(path: &Path) -> bool {
     #[cfg(windows)]
-    return default_browser().is_some_and(|exe| std::process::Command::new(exe).arg(path).spawn().is_ok());
+    return default_browser().is_some_and(|exe| std::process::Command::new(exe).arg(path).spawn().is_ok()); // fenêtre voulue
     #[cfg(not(windows))]
     return open::that_detached(path).is_ok();
 }
@@ -765,14 +768,14 @@ pub fn reveal_in_explorer(path: &Path) {
             }
         }
     }
-    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,\"{}\"", path.display())).spawn();
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,\"{}\"", path.display())).spawn(); // fenêtre voulue
 }
 
 pub fn open_terminal(dir: &Path) {
     // Windows Terminal si présent, sinon PowerShell.
-    let wt = std::process::Command::new("wt.exe").arg("-d").arg(dir).spawn();
+    let wt = std::process::Command::new("wt.exe").arg("-d").arg(dir).spawn(); // fenêtre voulue
     if wt.is_err() {
-        let _ = std::process::Command::new("powershell.exe")
+        let _ = std::process::Command::new("powershell.exe") // fenêtre voulue
             .arg("-NoExit")
             .current_dir(dir)
             .spawn();

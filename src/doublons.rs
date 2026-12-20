@@ -626,7 +626,7 @@ mod tests {
         std::fs::hard_link(d.join("double-nom.dat"), d.join("double-nom-2.dat")).unwrap();
         ecrire(&d.join("vraie-copie.dat"), b"contenu a deux noms");
         // jonction : le même dossier vu deux fois (mklink /J : sans droits administrateur)
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join("jonction")).arg(d.join("sous")).output().unwrap();
+        let ok = crate::winx::hidden_cmd("cmd").args(["/c", "mklink", "/J"]).arg(d.join("jonction")).arg(d.join("sous")).output().unwrap();
         assert!(ok.status.success());
         // lien symbolique vers un fichier, si ce compte a le droit d'en créer
         let symbolique = std::os::windows::fs::symlink_file(d.join("petit1.txt"), d.join("symbolique.txt")).is_ok();
@@ -828,7 +828,7 @@ mod tests {
         println!("jeu créé en {:.0} s", t0.elapsed().as_secs_f32());
         let memoire = || {
             let script = format!("$p=Get-Process -Id {}; '{{0:N0}} / {{1:N0}}' -f ($p.PrivateMemorySize64/1MB),($p.PeakPagedMemorySize64/1MB)", std::process::id());
-            let o = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).output().unwrap();
+            let o = crate::winx::hidden_cmd("powershell.exe").args(["-NoProfile", "-Command", &script]).output().unwrap();
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
         println!("mémoire avant (privée / pic) : {} Mo", memoire());

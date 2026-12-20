@@ -888,7 +888,7 @@ mod banc_lancement {
         // Le journal est hérité par les instances que lance Windows (même processus que l'appel).
         unsafe { std::env::set_var("EXPLORATEUR_BANC_SHELL", &journal) };
         if !ferme {
-            let _ = std::process::Command::new(&exe).arg(if deja { &b } else { &a }).arg("--test-hors-ecran").spawn().unwrap();
+            let _ = crate::winx::hidden_cmd(&exe).arg(if deja { &b } else { &a }).arg("--test-hors-ecran").spawn().unwrap();
             let t = Instant::now();
             while !found(&sw, if deja { &b } else { &a }) && t.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1075,7 +1075,7 @@ mod banc_verbes {
         unsafe { std::env::set_var("EXPLORATEUR_BANC_SHELL", &journal) };
         let mut lines = Vec::new();
         if seen {
-            let _ = std::process::Command::new(&exe).arg(&a).arg("--test-hors-ecran").spawn().unwrap();
+            let _ = crate::winx::hidden_cmd(&exe).arg(&a).arg("--test-hors-ecran").spawn().unwrap();
             let t = Instant::now();
             while !std::fs::read_to_string(&journal).unwrap_or_default().contains("inscrit") && t.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1136,7 +1136,7 @@ mod banc_depot {
         let src = b.join("déposé.txt");
         std::fs::write(&src, b"x").unwrap();
         let journal = base.join("journal.txt");
-        let _ = std::process::Command::new(&exe)
+        let _ = crate::winx::hidden_cmd(&exe)
             .arg(&a)
             .arg("--test-hors-ecran")
             .env("EXPLORATEUR_BANC_SHELL", &journal)

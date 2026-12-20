@@ -169,7 +169,7 @@ pub fn quick_look_within(
 ) {
     let (viewer, file) = (viewer.to_path_buf(), file.to_path_buf());
     std::thread::spawn(move || {
-        let child = std::process::Command::new(&viewer).arg("--apercu").arg(&file).spawn();
+        let child = crate::winx::hidden_cmd(&viewer).arg("--apercu").arg(&file).spawn();
         let failed = match child {
             Err(_) => true,
             Ok(mut c) => {
@@ -193,7 +193,7 @@ pub fn quick_look_within(
 }
 
 pub fn open(viewer: &Path, files: &[PathBuf]) -> bool {
-    std::process::Command::new(viewer).args(files).spawn().is_ok()
+    crate::winx::hidden_cmd(viewer).args(files).spawn().is_ok()
 }
 
 /// Lance une conversion et attend la fin. Renvoie (fichiers créés, erreurs).

@@ -319,7 +319,7 @@ fn bench_affichage() {
 
 /// Mémoire privée du processus (Mo).
 fn mem_mb() -> f64 {
-    let out = std::process::Command::new("powershell.exe")
+    let out = crate::winx::hidden_cmd("powershell.exe")
         .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {}).PrivateMemorySize64", std::process::id())])
         .output()
         .ok();
@@ -1000,17 +1000,17 @@ fn explorateur_par_defaut_registre() {
     use crate::winx::default_explorer::{disable_at, enable_at, is_enabled_at, registered_exe_at};
     let base = r"Software\ExplorateurTest\Classes";
     let reg = |sub: &str| -> Option<String> {
-        let o = std::process::Command::new("reg").args(["query", &format!(r"HKCU\{base}\{sub}"), "/ve"]).output().ok()?;
+        let o = crate::winx::hidden_cmd("reg").args(["query", &format!(r"HKCU\{base}\{sub}"), "/ve"]).output().ok()?;
         let t = String::from_utf8_lossy(&o.stdout).into_owned();
         // « (value not set) », « (valeur non définie) »… selon la langue de Windows : valeur vide.
         let unset = |v: &str| if v.starts_with('(') && v.ends_with(')') { String::new() } else { v.to_string() };
         o.status.success().then(|| t.lines().find(|l| l.contains("REG_SZ")).map(|l| unset(l.split("REG_SZ").nth(1).unwrap_or("").trim())).unwrap_or_default())
     };
     let set = |sub: &str, v: &str| {
-        let ok = std::process::Command::new("reg").args(["add", &format!(r"HKCU\{base}\{sub}"), "/ve", "/d", v, "/f"]).output().unwrap().status.success();
+        let ok = crate::winx::hidden_cmd("reg").args(["add", &format!(r"HKCU\{base}\{sub}"), "/ve", "/d", v, "/f"]).output().unwrap().status.success();
         assert!(ok);
     };
-    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\ExplorateurTest", "/f"]).output();
+    let _ = crate::winx::hidden_cmd("reg").args(["delete", r"HKCU\Software\ExplorateurTest", "/f"]).output();
     set(r"Directory\shell", "autre-explorateur"); // valeur d'avant, à garder
     set(r"Drive\shell\open\command", "autre.exe"); // verbe « open » d'une autre appli, à garder
     let exe = r"C:\Apps\Explorateur\Explorateur.exe";
@@ -1031,7 +1031,7 @@ fn explorateur_par_defaut_registre() {
     assert!(!is_enabled_at(base));
     assert_eq!(reg(r"Directory\shell").as_deref(), Some("autre-explorateur"), "ancienne valeur remise");
     assert_eq!(reg(r"Drive\shell").as_deref(), Some(""), "sans valeur d'avant : retirée");
-    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\ExplorateurTest", "/f"]).output();
+    let _ = crate::winx::hidden_cmd("reg").args(["delete", r"HKCU\Software\ExplorateurTest", "/f"]).output();
 }
 
 /// Audit n° 19 : une entrée « ../ » d'une archive ne sort jamais du dossier d'extraction.
@@ -1064,7 +1064,7 @@ fn copie_ignore_les_jonctions() {
     let src = d.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), "a").unwrap();
-    let ok = std::process::Command::new("cmd")
+    let ok = crate::winx::hidden_cmd("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(src.join("boucle"))
         .arg(&d)
@@ -1358,12 +1358,12 @@ fn synchro_dossier_d_un_chemin() {
 fn synchro_demarrage_avec_windows() {
     use crate::synchro::{autostart_at, set_autostart_at};
     let key = r"Software\ExplorateurTest\Run";
-    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\ExplorateurTest\Run", "/f"]).output();
+    let _ = crate::winx::hidden_cmd("reg").args(["delete", r"HKCU\Software\ExplorateurTest\Run", "/f"]).output();
     assert!(set_autostart_at(key, r"C:\Apps\Explorateur.exe", true));
     assert_eq!(autostart_at(key).as_deref(), Some(r#""C:\Apps\Explorateur.exe" --synchro"#));
     set_autostart_at(key, "", false);
     assert!(autostart_at(key).is_none());
-    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\ExplorateurTest\Run", "/f"]).output();
+    let _ = crate::winx::hidden_cmd("reg").args(["delete", r"HKCU\Software\ExplorateurTest\Run", "/f"]).output();
 }
 
 /// Bout en bout avec le vrai Syncthing, en boucle locale seulement (127.0.0.1, sans découverte,
@@ -3771,7 +3771,7 @@ fn maj_reelle() {
     std::fs::create_dir_all(&d).unwrap();
     let exe = d.join("Files.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-    let o = std::process::Command::new(&exe).args(["tests::maj_reelle_dans_la_copie", "--exact", "--ignored", "--nocapture"]).env("ESSAI_MAJ_COPIE", "1").output().unwrap();
+    let o = crate::winx::hidden_cmd(&exe).args(["tests::maj_reelle_dans_la_copie", "--exact", "--ignored", "--nocapture"]).env("ESSAI_MAJ_COPIE", "1").output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     println!("{}", String::from_utf8_lossy(&o.stdout));
 }
@@ -3853,7 +3853,7 @@ fn capture_070() {
 #[test]
 fn lien_actif_retient_copper() {
     // (processus à part : les copies des autres tests compteraient aussi comme du travail en cours)
-    let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["tests::lien_actif_retient_copper_seul", "--exact", "--ignored"]).output().unwrap();
+    let o = crate::winx::hidden_cmd(std::env::current_exe().unwrap()).args(["tests::lien_actif_retient_copper_seul", "--exact", "--ignored"]).output().unwrap();
     let sortie = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success() && sortie.contains("1 passed"), "{sortie}");
 }
@@ -4639,4 +4639,23 @@ fn capture_vague4() {
         }
     }
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// Règle n° 0 : aucun programme ne se lance sans `CREATE_NO_WINDOW`, ni dans l'appli ni dans les
+/// tests, sauf ceux dont l'utilisateur demande la fenêtre (marqués « fenêtre voulue »).
+#[test]
+fn lancements_sans_console() {
+    let mut fautes = Vec::new();
+    for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten() {
+        let texte = std::fs::read_to_string(f.path()).unwrap();
+        let lignes: Vec<&str> = texte.lines().collect();
+        for (i, l) in lignes.iter().enumerate() {
+            let lance = l.contains(concat!("process::", "Command::new(")) || (f.file_name() == "git.rs" && l.contains(concat!("= ", "Command::new(")));
+            let suite = &lignes[i..(i + 14).min(lignes.len())];
+            if lance && !l.contains("fenêtre voulue") && !suite.iter().any(|s| s.contains("creation_flags(") || s.contains("no_window(&mut")) {
+                fautes.push(format!("{}:{} {}", f.path().display(), i + 1, l.trim()));
+            }
+        }
+    }
+    assert!(fautes.is_empty(), "{}", fautes.join("\n"));
 }
