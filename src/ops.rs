@@ -1,10 +1,11 @@
 //! Opérations sur les fichiers, exécutées en file d'attente hors de l'interface.
 //! Chaque opération réussie renvoie de quoi l'annuler (Ctrl+Z).
-use crate::fsx::unique_name;
+use crate::copie::{self, Avance, Element, Mode, Refus, raison, renommer};
+use crate::fsx::{dedans, nom_libre, unique_name};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use socle::tr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -55,6 +56,11 @@ impl Undo {
 }
 
 impl Op {
+    /// Annulation d'une opération précédente (Ctrl+Z).
+    pub fn annulation(&self) -> bool {
+        matches!(self, Op::MoveBack(_) | Op::TrashForUndo(_) | Op::Restore { .. })
+    }
+
     /// Nom de l'opération (barre de progression, toast de fin), dans la langue du moment.
     fn label(&self) -> &'static str {
         match self {
@@ -73,7 +79,7 @@ impl Op {
 }
 
 pub enum OpEvent {
-    Progress { label: &'static str, done: usize, total: usize, current: String },
+    Progress { label: &'static str, avance: Avance },
     /// `moved` : (avant, après) des éléments renommés ou déplacés (couleurs et épingles les suivent).
     Finished { label: &'static str, errors: Vec<String>, touched: Vec<PathBuf>, undo: Option<Undo>, moved: Vec<(PathBuf, PathBuf)>, blocage: Option<Box<crate::bloque::Blocage>> },
 }
@@ -83,6 +89,13 @@ pub struct Ops {
     tx: Sender<(Op, crate::occupe::Occupe)>,
     pub rx: Receiver<OpEvent>,
     pub cancel: Arc<AtomicBool>,
+    /// Demandes pas encore finies, et nombre de demandes depuis le début.
+    en_attente: Arc<AtomicUsize>,
+    soumises: std::cell::Cell<u64>,
+    /// Fermeture demandée tout de suite : les demandes suivantes sont ignorées.
+    arret: Arc<AtomicBool>,
+    /// Une opération a fini avec une erreur depuis que la fermeture attend.
+    pub rate: Arc<AtomicBool>,
     /// Fenêtre dont le bouton de la barre des tâches montre l'avancement (0 : aucune).
     pub hwnd: Arc<std::sync::atomic::AtomicIsize>,
 }
@@ -93,6 +106,8 @@ impl Ops {
         let (ev_tx, rx) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
+        let (en_attente, arret, rate): (Arc<AtomicUsize>, Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
+        let (attente2, arret2, rate2) = (en_attente.clone(), arret.clone(), rate.clone());
         let hwnd: Arc<std::sync::atomic::AtomicIsize> = Default::default();
         let h2 = hwnd.clone();
         let ctx = ctx.clone();
@@ -100,18 +115,42 @@ impl Ops {
             // (depuis ce fil : la barre avance aussi quand la fenêtre est réduite)
             let mut barre = crate::winx::BarreTaches::default();
             while let Ok((op, _occupe)) = op_rx.recv() {
-                c2.store(false, Ordering::Relaxed);
-                let barre = std::cell::RefCell::new(&mut barre);
-                run(op, &ev_tx, &c2, &ctx, &|done, total| barre.borrow_mut().avancer(h2.load(Ordering::Relaxed), done, total));
-                barre.borrow_mut().finir(h2.load(Ordering::Relaxed));
+                c2.store(false, Ordering::SeqCst);
+                if !arret2.load(Ordering::SeqCst) {
+                    let barre = std::cell::RefCell::new(&mut barre);
+                    if !run(op, &ev_tx, &c2, &ctx, &|done, total| barre.borrow_mut().avancer(h2.load(Ordering::Relaxed), done, total)) {
+                        rate2.store(true, Ordering::SeqCst);
+                    }
+                    barre.borrow_mut().finir(h2.load(Ordering::Relaxed));
+                }
+                drop(_occupe);
+                attente2.fetch_sub(1, Ordering::SeqCst);
                 ctx.request_repaint();
             }
         });
-        Ops { tx, rx, cancel, hwnd }
+        Ops { tx, rx, cancel, en_attente, soumises: Default::default(), arret, rate, hwnd }
     }
 
+    /// Met en file. Chaque demande finit par un `Finished`.
     pub fn submit(&self, op: Op) {
+        self.en_attente.fetch_add(1, Ordering::SeqCst);
+        self.soumises.set(self.soumises.get() + 1);
         let _ = self.tx.send((op, crate::occupe::Occupe::nouveau()));
+    }
+
+    /// Numéro de la dernière demande (1, 2, 3…).
+    pub fn derniere(&self) -> u64 {
+        self.soumises.get()
+    }
+
+    pub fn occupe(&self) -> bool {
+        self.en_attente.load(Ordering::SeqCst) > 0
+    }
+
+    /// Arrête l'opération en cours et oublie les suivantes (la fenêtre se ferme).
+    pub fn arreter(&self) {
+        self.arret.store(true, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -139,7 +178,8 @@ pub fn enregistrer_colle(dst: &Path, c: Colle) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, barre: &dyn Fn(usize, usize)) {
+/// Vrai si tout s'est bien passé.
+fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, barre: &dyn Fn(usize, usize)) -> bool {
     let label = op.label();
     let mut errors = Vec::new();
     let mut touched = Vec::new();
@@ -149,10 +189,28 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
     let mut bloques: Vec<PathBuf> = Vec::new();
     let mut sur = false; // (Windows l'a dit ; sinon, seulement si un programme est trouvé)
     let mut reprise: Option<Op> = None;
-    let progress = |done: usize, total: usize, cur: &Path| {
-        barre(done, total);
-        let _ = ev.send(OpEvent::Progress { label, done, total, current: name_of(cur) });
+    let avancer = |a: &Avance| {
+        // (en octets quand ils sont connus : un seul gros fichier avance aussi)
+        if a.octets_total > 0 { barre((a.octets * 1000 / a.octets_total) as usize, 1000) } else { barre(a.fait, a.total) }
+        let _ = ev.send(OpEvent::Progress { label, avance: a.clone() });
         ctx.request_repaint();
+    };
+    let progress = |fait: usize, total: usize, cur: &Path| avancer(&Avance { fait, total, nom: name_of(cur), ..Default::default() });
+    // Fin d'une copie : ce qui est arrivé s'annule (même arrêté en route), ce qui est pris se reprend.
+    let mut copier = |elems: Vec<Element>, errors: &mut Vec<String>, touched: &mut Vec<PathBuf>| {
+        let b = copie::lancer(&elems, Mode::Copier, cancel, &avancer);
+        let crees: Vec<PathBuf> = b.faits.iter().map(|&i| elems[i].dst.clone()).collect();
+        touched.extend(crees.iter().cloned());
+        if b.annule {
+            errors.push(tr!("Annulé").into());
+        }
+        dire(&b, errors);
+        let pris: Vec<(PathBuf, PathBuf)> = b.refus.iter().filter(|r| crate::bloque::est_occupe(&r.err)).map(|r| (r.src.clone(), r.dst.clone())).collect();
+        if !pris.is_empty() {
+            (bloques, sur) = (pris.iter().map(|r| r.0.clone()).collect(), true);
+            reprise = Some(Op::CopyTo(pris));
+        }
+        (!crees.is_empty()).then_some(Undo::Created(crees))
     };
     match op {
         Op::Copy { srcs, dst } | Op::Move { srcs, dst } if srcs.is_empty() || !dst.is_dir() => {
@@ -160,42 +218,17 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
             errors.push(tr!("Destination invalide").into());
         }
         Op::Copy { srcs, dst } => {
-            let total = srcs.len();
-            let mut created = Vec::new();
-            let mut rates = Vec::new();
-            for (i, s) in srcs.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    errors.push(tr!("Annulé").into());
-                    break;
-                }
-                progress(i, total, s);
-                let name = name_of(s);
-                if dst.starts_with(s) {
-                    errors.push(tr!("{name} : impossible de copier un dossier dans lui-même", name = name));
+            let mut promis = std::collections::HashSet::new();
+            let mut elems = Vec::new();
+            for s in srcs {
+                if dedans(&dst, &s) {
+                    errors.push(tr!("{name} : impossible de copier un dossier dans lui-même", name = name_of(&s)));
                     continue;
                 }
-                let target = unique_name(&dst, &name);
-                let avant = rates.len();
-                match copy_any(s, &target, cancel, &mut rates) {
-                    Ok(()) => {
-                        for (f, _) in &rates[avant..] {
-                            errors.push(tr!("{name} : utilisé par un autre programme", name = name_of(f)));
-                        }
-                        if target.exists() {
-                            touched.push(target.clone());
-                            created.push(target);
-                        }
-                    }
-                    Err(e) => errors.push(tr!("{name} : {e}", name = name, e = e)),
-                }
+                let cible = place(&s, &dst, &mut promis);
+                elems.push(Element { src: s, dst: cible });
             }
-            if !created.is_empty() {
-                undo = Some(Undo::Created(created));
-            }
-            if !rates.is_empty() {
-                (bloques, sur) = (rates.iter().map(|r| r.0.clone()).collect(), true);
-                reprise = Some(Op::CopyTo(rates));
-            }
+            undo = copier(elems, &mut errors, &mut touched);
         }
         Op::Coller(dst) => match crate::winx::lire_colle().and_then(|c| enregistrer_colle(&dst, c)) {
             Ok(p) => {
@@ -205,102 +238,70 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
             Err(e) => errors.push(e),
         },
         Op::CopyTo(paires) => {
-            let total = paires.len();
-            let (mut created, mut rates) = (Vec::new(), Vec::new());
-            for (i, (s, target)) in paires.iter().enumerate() {
-                progress(i, total, s);
-                let name = name_of(s);
-                if target.exists() {
-                    errors.push(tr!("{name} existe déjà", name = name));
-                    continue;
-                }
-                match std::fs::copy(s, target) {
-                    Ok(_) => {
-                        touched.push(target.clone());
-                        created.push(target.clone());
-                    }
-                    Err(e) => {
-                        if crate::bloque::est_occupe(&e) {
-                            rates.push((s.clone(), target.clone()));
-                        }
-                        errors.push(tr!("{name} : {e}", name = name, e = e));
-                    }
-                }
-            }
-            if !created.is_empty() {
-                undo = Some(Undo::Created(created));
-            }
-            if !rates.is_empty() {
-                (bloques, sur) = (rates.iter().map(|r| r.0.clone()).collect(), true);
-                reprise = Some(Op::CopyTo(rates));
-            }
+            let (libres, prises): (Vec<_>, Vec<_>) = paires.into_iter().partition(|p| p.1.symlink_metadata().is_err());
+            errors.extend(prises.iter().map(|p| tr!("{name} existe déjà", name = name_of(&p.0))));
+            undo = copier(libres.into_iter().map(|(src, dst)| Element { src, dst }).collect(), &mut errors, &mut touched);
         }
         Op::Move { srcs, dst } => {
-            let total = srcs.len();
-            let mut moved = Vec::new();
-            for (i, s) in srcs.iter().enumerate() {
-                progress(i, total, s);
-                let name = name_of(s);
-                if s.parent() == Some(dst.as_path()) {
+            let mut promis = std::collections::HashSet::new();
+            let mut paires = Vec::new();
+            for s in srcs {
+                if s.parent().is_some_and(|p| crate::app::same_path(p, &dst)) {
                     continue;
                 }
-                if dst.starts_with(s) {
-                    errors.push(tr!("{name} : impossible de déplacer un dossier dans lui-même", name = name));
+                if dedans(&dst, &s) {
+                    errors.push(tr!("{name} : impossible de déplacer un dossier dans lui-même", name = name_of(&s)));
                     continue;
                 }
-                let target = unique_name(&dst, &name);
-                match move_any(s, &target, cancel) {
-                    Ok(()) => {
-                        touched.push(target.clone());
-                        touched.push(s.clone());
-                        moved.push((s.clone(), target));
-                    }
-                    Err(e) => {
-                        // (copié ailleurs mais original impossible à retirer : rien à reprendre)
-                        if s.exists() && !target.exists() {
-                            sur |= crate::bloque::est_occupe(&e);
-                            bloques.push(s.clone());
-                        }
-                        errors.push(tr!("{name} : {e}", name = name, e = e));
-                    }
-                }
+                let cible = place(&s, &dst, &mut promis);
+                paires.push((s, cible));
             }
-            if !moved.is_empty() {
-                moved_pairs.extend(moved.iter().cloned());
-                undo = Some(Undo::Moved(moved));
+            let lot = deplacer(&paires, cancel, &avancer);
+            errors.extend(lot.erreurs);
+            touched.extend(lot.faits.iter().flat_map(|(a, b)| [b.clone(), a.clone()]));
+            moved_pairs.extend(lot.faits.iter().cloned());
+            if !lot.faits.is_empty() {
+                undo = Some(Undo::Moved(lot.faits));
             }
+            sur |= lot.occupe;
+            bloques = lot.restes.iter().map(|p| p.0.clone()).collect();
             reprise = Some(Op::Move { srcs: bloques.clone(), dst });
         }
         Op::MoveBack(pairs) => {
-            // (to → from), en deux temps : l'annulation d'un renommage « décalé » (b→a, c→b) marche.
-            let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(from, to)| (to, from)).collect();
-            let (done, errs) = move_batch(&back, cancel, &progress);
-            errors.extend(errs);
-            moved_pairs.extend(done.iter().cloned());
-            touched.extend(done.into_iter().flat_map(|(a, b)| [a, b]));
+            // (to → from ; déjà revenus : rien à faire)
+            let retour: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(de, vers)| (vers, de)).filter(|(a, b)| a.symlink_metadata().is_ok() || b.symlink_metadata().is_err()).collect();
+            let lot = deplacer(&retour, cancel, &avancer);
+            errors.extend(lot.erreurs);
+            moved_pairs.extend(lot.faits.iter().cloned());
+            touched.extend(lot.faits.into_iter().flat_map(|(a, b)| [a, b]));
+            // Ce qui n'est pas revenu reste annulable : Ctrl+Z ou « Réessayer » recommence.
+            if !lot.restes.is_empty() {
+                sur |= lot.occupe;
+                bloques = lot.restes.iter().map(|p| p.0.clone()).collect();
+                let reste: Vec<_> = lot.restes.into_iter().map(|(a, b)| (b, a)).collect();
+                undo = Some(Undo::Moved(reste.clone()));
+                reprise = Some(Op::MoveBack(reste));
+            }
         }
         Op::Rename(pairs) => {
-            let (done, errs) = move_batch(&pairs, cancel, &progress);
-            if !errs.is_empty() {
-                let faits: std::collections::HashSet<&PathBuf> = done.iter().map(|d| &d.0).collect();
-                let reste: Vec<(PathBuf, PathBuf)> = pairs.iter().filter(|p| !faits.contains(&p.0) && p.0.exists()).cloned().collect();
-                bloques = reste.iter().map(|p| p.0.clone()).collect();
-                reprise = Some(Op::Rename(reste));
-            }
-            errors.extend(errs);
-            touched.extend(done.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
-            moved_pairs.extend(done.iter().cloned());
-            if !done.is_empty() {
-                undo = Some(Undo::Moved(done));
+            let lot = deplacer(&pairs, cancel, &avancer);
+            errors.extend(lot.erreurs);
+            sur |= lot.occupe;
+            bloques = lot.restes.iter().map(|p| p.0.clone()).collect();
+            reprise = Some(Op::Rename(lot.restes));
+            touched.extend(lot.faits.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
+            moved_pairs.extend(lot.faits.iter().cloned());
+            if !lot.faits.is_empty() {
+                undo = Some(Undo::Moved(lot.faits));
             }
         }
         Op::Trash(paths) => {
             progress(0, paths.len(), paths.first().map(|p| p.as_path()).unwrap_or(Path::new("")));
             let at = SystemTime::now();
-            match trash::delete_all(&paths) {
+            match crate::corbeille::jeter(&paths) {
                 Ok(()) => undo = Some(Undo::Trashed { paths: paths.clone(), at }),
                 Err(e) => {
-                    errors.push(e.to_string());
+                    errors.push(e);
                     // ce qui est parti reste annulable ; le reste pourra être repris
                     let (reste, partis): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| p.symlink_metadata().is_ok());
                     if !partis.is_empty() {
@@ -316,7 +317,7 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
             Err(e) => errors.push(e),
             Ok(()) => {
                 let at = SystemTime::now();
-                let b = crate::doublons::supprimer(&lots, cancel, &progress, &|v| trash::delete_all(v).map_err(|e| e.to_string()));
+                let b = crate::doublons::supprimer(&lots, cancel, &progress, &crate::corbeille::jeter);
                 errors = b.erreurs;
                 if b.gardes > 0 {
                     errors.push(tr!("{n} fichier laissé en place (modifié, occupé ou introuvable depuis la recherche)|{n} fichiers laissés en place (modifiés, occupés ou introuvables depuis la recherche)", n = b.gardes));
@@ -342,30 +343,26 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
         Op::TrashForUndo(paths) => {
             let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
             if !existing.is_empty() {
-                if let Err(e) = trash::delete_all(&existing) {
-                    errors.push(e.to_string());
+                if let Err(e) = crate::corbeille::jeter(&existing) {
+                    errors.push(e);
+                    // (pas partis : encore annulables)
+                    let reste: Vec<PathBuf> = existing.iter().filter(|p| p.symlink_metadata().is_ok()).cloned().collect();
+                    if !reste.is_empty() {
+                        undo = Some(Undo::Created(reste.clone()));
+                        bloques = reste.clone();
+                        reprise = Some(Op::TrashForUndo(reste));
+                    }
                 }
             }
             touched = existing;
         }
         Op::Restore { paths, since } => {
-            #[cfg(any(windows, target_os = "linux"))]
-            {
-                use trash::os_limited;
-                let since_s = since.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - 5;
-                match os_limited::list() {
-                    Ok(items) => {
-                        let wanted: Vec<_> = items
-                            .into_iter()
-                            .filter(|it| it.time_deleted >= since_s && paths.contains(&it.original_parent.join(&it.name)))
-                            .collect();
-                        if wanted.is_empty() {
-                            errors.push(tr!("introuvable dans la corbeille").into());
-                        } else if let Err(e) = os_limited::restore_all(wanted) {
-                            errors.push(e.to_string());
-                        }
-                    }
-                    Err(e) => errors.push(e.to_string()),
+            if let Err(e) = crate::corbeille::restaurer(&paths, since) {
+                errors.push(e);
+                // (encore dans la Corbeille : la place est prise, ou le fichier retenu)
+                let reste: Vec<PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_err()).cloned().collect();
+                if !reste.is_empty() && errors[0] != tr!("introuvable dans la corbeille") {
+                    undo = Some(Undo::Trashed { paths: reste, at: since });
                 }
             }
             touched = paths;
@@ -373,12 +370,16 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
         Op::Delete(paths) => {
             let total = paths.len();
             for (i, p) in paths.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    errors.push(tr!("Annulé").into());
+                    break;
+                }
                 progress(i, total, p);
                 let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
                 if let Err(e) = r {
                     sur |= crate::bloque::est_occupe(&e);
                     bloques.push(p.clone());
-                    errors.push(tr!("{name} : {e}", name = p.display(), e = e));
+                    errors.push(tr!("{name} : {e}", name = name_of(p), e = raison(&e)));
                 }
             }
             reprise = Some(Op::Delete(bloques.clone()));
@@ -391,8 +392,7 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
                     undo = Some(Undo::Created(vec![dst]));
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&dst);
-                    errors.push(e.to_string());
+                    errors.push(raison(&e));
                     if crate::bloque::est_occupe(&e) {
                         (bloques, sur) = (srcs.clone(), true);
                         reprise = Some(Op::Zip { srcs, dst });
@@ -416,79 +416,143 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
     }
     let blocage = reprise.filter(|_| !errors.is_empty() && !bloques.is_empty()).and_then(|reprise| {
         let programmes = crate::bloque::programmes(&bloques);
-        (sur || !programmes.is_empty()).then(|| Box::new(crate::bloque::Blocage { fichiers: bloques, programmes, reprise }))
+        (sur || !programmes.is_empty()).then(|| Box::new(crate::bloque::Blocage { fichiers: bloques, programmes, reprise, annuler: None }))
     });
+    let bien = errors.is_empty();
     let _ = ev.send(OpEvent::Finished { label, errors, touched, undo, moved: moved_pairs, blocage });
+    bien
 }
 
-/// Déplace ou renomme plusieurs chemins (source → destination) en deux temps : chaque source
-/// prend d'abord un nom temporaire à côté d'elle, puis va à sa destination. Permet a→b, b→c dans
-/// un même lot (et leur annulation). Une destination qui existe (hors celles libérées par le lot)
-/// n'est jamais écrasée : la source reprend son nom. Renvoie les paires faites et les erreurs.
-pub fn move_batch(
-    pairs: &[(PathBuf, PathBuf)],
-    cancel: &AtomicBool,
-    progress: &dyn Fn(usize, usize, &Path),
-) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
-    let total = pairs.len();
-    let mut errors = Vec::new();
-    let mut temps = Vec::with_capacity(total);
-    for (i, (src, _)) in pairs.iter().enumerate() {
-        let tmp = src.with_file_name(format!(".explorateur-{}-{i}.tmp", std::process::id()));
-        match std::fs::rename(src, &tmp) {
-            Ok(()) => temps.push(Some(tmp)),
-            Err(e) => {
-                errors.push(tr!("{name} : {e}", name = name_of(src), e = e));
-                temps.push(None);
+/// Erreurs d'une copie, une ligne par fichier refusé.
+fn dire(b: &copie::Bilan, errors: &mut Vec<String>) {
+    if let Some((besoin, libre)) = b.place {
+        errors.push(tr!("pas assez de place : {besoin} nécessaires, {libre} libres", besoin = crate::fsx::human_size(besoin), libre = crate::fsx::human_size(libre)));
+    }
+    errors.extend(b.refus.iter().map(|r: &Refus| tr!("{name} : {e}", name = name_of(&r.src), e = raison(&r.err))));
+}
+
+/// Place libre de `s` dans `dst`, différente de celles déjà promises aux autres du lot.
+fn place(s: &Path, dst: &Path, promis: &mut std::collections::HashSet<String>) -> PathBuf {
+    let mut nom = name_of(s);
+    if nom.is_empty() {
+        nom = s.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect(); // (« D:\ »)
+    }
+    let p = nom_libre(dst, &nom, s.is_dir(), &|c| promis.contains(&clef(c)));
+    promis.insert(clef(&p));
+    p
+}
+
+fn clef(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+/// Ce qu'un déplacement (ou un renommage) a donné.
+#[derive(Default)]
+pub struct Lot {
+    pub faits: Vec<(PathBuf, PathBuf)>,
+    pub erreurs: Vec<String>,
+    /// Pas faits, mais encore possibles : la source est là, la place est libre.
+    pub restes: Vec<(PathBuf, PathBuf)>,
+    /// Un programme retient l'un d'eux (Windows l'a dit).
+    pub occupe: bool,
+}
+
+/// Déplace ou renomme plusieurs chemins (source → destination). Un renommage par fichier, dans
+/// l'ordre qui libère les places (a→b, b→c : b d'abord). Seul un échange (a→b, b→a) passe par un
+/// nom provisoire, qui garde le nom d'origine : arrêté en route, rien ne perd son nom. Une
+/// destination qui existe (hors celles libérées par le lot) n'est jamais écrasée. Vers un autre
+/// disque : copie puis suppression, voir `copie`.
+pub fn deplacer(paires: &[(PathBuf, PathBuf)], cancel: &AtomicBool, avancer: &dyn Fn(&Avance)) -> Lot {
+    let mut lot = Lot::default();
+    let par_source: std::collections::HashMap<String, usize> = paires.iter().enumerate().map(|(i, p)| (clef(&p.0), i)).collect();
+    let mut vus = vec![false; paires.len()];
+    let mut ailleurs: Vec<usize> = Vec::new(); // (vers un autre disque : tous ensemble, à la fin)
+    let mut fait = 0;
+    'lot: for debut in 0..paires.len() {
+        if vus[debut] {
+            continue;
+        }
+        // Chaîne : chacun attend que le suivant libère sa place.
+        let mut chaine = vec![debut];
+        vus[debut] = true;
+        let mut boucle = None;
+        while let Some(&j) = par_source.get(&clef(&paires[*chaine.last().unwrap()].1)) {
+            if vus[j] {
+                boucle = (j != *chaine.last().unwrap() && chaine.contains(&j)).then_some(j);
+                break;
+            }
+            vus[j] = true;
+            chaine.push(j);
+        }
+        let mut provisoire = None;
+        if let Some(j) = boucle {
+            let src = &paires[j].0;
+            let tmp = nom_libre(src.parent().unwrap_or(src), &format!("{}.échange", name_of(src)), true, &|_| false);
+            if renommer(src, &tmp).is_ok() {
+                provisoire = Some((j, tmp));
+            }
+        }
+        for &i in chaine.iter().rev() {
+            let (src, dst) = &paires[i];
+            if cancel.load(Ordering::Relaxed) {
+                if let Some((j, tmp)) = &provisoire {
+                    let _ = renommer(tmp, &paires[*j].0);
+                }
+                lot.erreurs.push(tr!("Annulé").into());
+                break 'lot;
+            }
+            avancer(&Avance { fait, total: paires.len(), nom: name_of(dst), ..Default::default() });
+            fait += 1;
+            let de = provisoire.as_ref().filter(|p| p.0 == i).map_or(src, |p| &p.1);
+            let r = if clef(src) != clef(dst) && dst.symlink_metadata().is_ok() {
+                Err(std::io::Error::from_raw_os_error(183))
+            } else {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                renommer(de, dst)
+            };
+            match r {
+                Ok(()) => lot.faits.push((src.clone(), dst.clone())),
+                Err(e) if copie::autre_disque(&e) => ailleurs.push(i),
+                Err(e) => {
+                    if de != src {
+                        let _ = renommer(de, src);
+                    }
+                    if e.raw_os_error() == Some(183) {
+                        lot.erreurs.push(tr!("{name} existe déjà", name = name_of(dst)));
+                    } else {
+                        lot.erreurs.push(tr!("{name} : {e}", name = name_of(src), e = raison(&e)));
+                        lot.occupe |= crate::bloque::est_occupe(&e);
+                        if src.symlink_metadata().is_ok() {
+                            lot.restes.push((src.clone(), dst.clone()));
+                        }
+                    }
+                }
             }
         }
     }
-    let mut done = Vec::new();
-    for (i, ((src, dst), tmp)) in pairs.iter().zip(temps).enumerate() {
-        let Some(tmp) = tmp else { continue };
-        progress(i, total, dst);
-        let res = if cancel.load(Ordering::Relaxed) {
-            Err(tr!("annulé").to_string())
-        } else if std::fs::symlink_metadata(dst).is_ok() {
-            Err(tr!("{name} existe déjà", name = name_of(dst)))
-        } else {
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            move_any(&tmp, dst, cancel).map_err(|e| tr!("{name} : {e}", name = name_of(dst), e = e))
-        };
-        match res {
-            Ok(()) => done.push((src.clone(), dst.clone())),
-            Err(e) => {
-                let _ = std::fs::rename(&tmp, src);
-                errors.push(e);
+    if !ailleurs.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let elems: Vec<Element> = ailleurs.iter().map(|&i| Element { src: paires[i].0.clone(), dst: paires[i].1.clone() }).collect();
+        let b = copie::lancer(&elems, Mode::Deplacer, cancel, avancer);
+        if b.annule {
+            lot.erreurs.push(tr!("Annulé").into());
+        }
+        dire(&b, &mut lot.erreurs);
+        for &(i, n) in &b.restes {
+            lot.erreurs.push(tr!("{name} : {n} fichier écrit entre-temps, laissé à sa place|{name} : {n} fichiers écrits entre-temps, laissés à leur place", name = name_of(&elems[i].src), n = n));
+        }
+        lot.occupe |= b.refus.iter().any(|r| crate::bloque::est_occupe(&r.err));
+        let faits: std::collections::HashSet<usize> = b.faits.iter().copied().collect();
+        for (k, e) in elems.into_iter().enumerate() {
+            if faits.contains(&k) {
+                lot.faits.push((e.src, e.dst));
+            } else if !b.annule {
+                lot.restes.push((e.src, e.dst));
             }
         }
     }
-    (done, errors)
-}
-
-fn move_any(src: &Path, dst: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
-    // Même disque : renommage instantané. Autre disque : copie puis suppression. Toute autre erreur
-    // (fichier utilisé…) s'arrête là : copier laisserait l'élément en double.
-    match std::fs::rename(src, dst) {
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
-        r => return r,
-    }
-    let dossier = src.is_dir();
-    let retirer = |p: &Path| if dossier { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-    let mut rates = Vec::new();
-    let copie = copy_any(src, dst, cancel, &mut rates);
-    if !rates.is_empty() {
-        let _ = retirer(dst); // (copie incomplète, faite ici ; l'original est intact)
-        return Err(std::io::Error::from_raw_os_error(32));
-    }
-    copie?;
-    let r = retirer(src);
-    if r.is_err() && !dossier {
-        let _ = std::fs::remove_file(dst); // original toujours là : pas de double
-    }
-    r
+    lot
 }
 
 /// Taille décompressée maximale acceptée pour une archive (au-delà : bombe de décompression ou
@@ -518,6 +582,9 @@ fn unzip(zip: &Path, dst: &Path, cancel: &AtomicBool, progress: &dyn Fn(usize, u
     }
     let n = a.len();
     let mut buf = vec![0u8; 256 * 1024];
+    // Archive venue d'internet : la marque de Windows suit chaque fichier extrait, sinon un
+    // programme qui en sort se lancerait sans avertissement.
+    let marque = std::fs::read(flux_internet(zip)).ok().filter(|m| !m.is_empty() && m.len() < 64 * 1024);
     for i in 0..n {
         if cancel.load(Ordering::Relaxed) {
             return Err(tr!("annulé").into());
@@ -553,12 +620,25 @@ fn unzip(zip: &Path, dst: &Path, cancel: &AtomicBool, progress: &dyn Fn(usize, u
             left -= k as u64;
             std::io::Write::write_all(&mut w, &buf[..k]).map_err(|e| e.to_string())?;
         }
+        if let Some(m) = &marque {
+            let _ = std::fs::write(flux_internet(&out), m); // (disque sans flux, exFAT : rien)
+        }
+        if let Some(t) = date_zip(e.last_modified()) {
+            let _ = w.set_modified(t);
+        }
     }
     Ok(())
 }
 
+/// Flux où Windows note qu'un fichier vient d'internet.
+fn flux_internet(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(":Zone.Identifier");
+    s.into()
+}
+
 /// Espace libre du disque qui contient `p`.
-fn free_space(p: &Path) -> Option<u64> {
+pub fn free_space(p: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -575,50 +655,14 @@ fn free_space(p: &Path) -> Option<u64> {
     }
 }
 
-/// Copie un fichier ou un dossier. L'élément choisi est suivi s'il s'agit d'un lien, mais à
-/// l'intérieur d'un dossier les liens et jonctions sont ignorés (sinon boucles, comme
-/// « Application Data » dans un profil, ou copie d'une cible énorme).
-/// Un fichier utilisé par un autre programme n'arrête pas la copie : il va dans `rates`.
-fn copy_any(src: &Path, dst: &Path, cancel: &AtomicBool, rates: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    let meta = std::fs::metadata(src)?;
-    if meta.is_dir() { copy_dir(src, dst, cancel, rates) } else { copy_file(src, dst, rates) }
-}
-
-fn copy_file(src: &Path, dst: &Path, rates: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    // Sous Windows, std::fs::copy utilise CopyFileExW (rapide, garde les attributs).
-    match std::fs::copy(src, dst) {
-        Err(e) if crate::bloque::est_occupe(&e) => rates.push((src.to_path_buf(), dst.to_path_buf())),
-        r => return r.map(|_| ()),
-    }
-    Ok(())
-}
-
-fn copy_dir(src: &Path, dst: &Path, cancel: &AtomicBool, rates: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for e in std::fs::read_dir(src)? {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other(tr!("annulé")));
-        }
-        let e = e?;
-        let ft = e.file_type()?; // sans suivre les liens
-        let to = dst.join(e.file_name());
-        if ft.is_symlink() {
-            continue;
-        } else if ft.is_dir() {
-            copy_dir(&e.path(), &to, cancel, rates)?;
-        } else {
-            copy_file(&e.path(), &to, rates)?;
-        }
-    }
-    Ok(())
-}
-
 fn zip_files(srcs: &[PathBuf], dst: &Path, cancel: &AtomicBool, progress: &dyn Fn(usize, usize, &Path)) -> std::io::Result<()> {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
-    let file = std::fs::File::create(dst)?;
-    let mut w = zip::ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    // (« .partiel » jusqu'au bout : arrêté en route, il ne passe pas pour une archive entière)
+    let provisoire = nom_libre(dst.parent().unwrap_or(dst), &format!("{}.partiel", name_of(dst)), true, &|_| false);
+    let _menage = Menage(&provisoire);
+    let mut w = zip::ZipWriter::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&provisoire)?));
+    let base_opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     // Liste à plat de (chemin disque, nom dans l'archive)
     let mut items: Vec<(PathBuf, String)> = Vec::new();
     for s in srcs {
@@ -643,6 +687,7 @@ fn zip_files(srcs: &[PathBuf], dst: &Path, cancel: &AtomicBool, progress: &dyn F
         }
     }
     let total = items.len();
+    let mut buf = vec![0u8; 256 * 1024];
     for (i, (p, name)) in items.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(std::io::Error::other(tr!("annulé")));
@@ -651,13 +696,52 @@ fn zip_files(srcs: &[PathBuf], dst: &Path, cancel: &AtomicBool, progress: &dyn F
             progress(i, total, p);
         }
         if name.ends_with('/') {
+            let opts = dater(base_opts, std::fs::metadata(p).ok().as_ref());
             w.add_directory(name.trim_end_matches('/'), opts).map_err(std::io::Error::other)?;
         } else {
-            w.start_file(name, opts).map_err(std::io::Error::other)?;
+            use std::io::Read;
             let mut f = std::fs::File::open(p)?;
-            std::io::copy(&mut f, &mut w)?;
+            let m = f.metadata()?;
+            // (plus de 4 Go : format « zip64 », à annoncer d'avance ; un peu de marge, la
+            // compression peut faire grossir un fichier déjà compressé)
+            let opts = dater(base_opts, Some(&m)).large_file(m.len() > 0xF000_0000);
+            w.start_file(name, opts).map_err(std::io::Error::other)?;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other(tr!("annulé")));
+                }
+                let k = f.read(&mut buf)?;
+                if k == 0 {
+                    break;
+                }
+                w.write_all(&buf[..k])?;
+            }
         }
     }
     w.finish().map_err(std::io::Error::other)?.flush()?;
-    Ok(())
+    renommer(&provisoire, dst)
 }
+
+/// Efface un fichier provisoire en partant, s'il est encore là.
+struct Menage<'a>(&'a Path);
+impl Drop for Menage<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+/// Date de modification d'un fichier, à l'heure locale (c'est ainsi que les zips la gardent).
+fn dater(o: zip::write::SimpleFileOptions, m: Option<&std::fs::Metadata>) -> zip::write::SimpleFileOptions {
+    use chrono::{Datelike, Timelike};
+    let d = m.and_then(|m| m.modified().ok()).map(chrono::DateTime::<chrono::Local>::from);
+    let z = d.and_then(|d| zip::DateTime::from_date_and_time(d.year().try_into().ok()?, d.month() as u8, d.day() as u8, d.hour() as u8, d.minute() as u8, d.second() as u8).ok());
+    z.map_or(o, |z| o.last_modified_time(z))
+}
+
+/// Date d'une entrée de zip ; rien si l'archive n'en a pas (1er janvier 1980).
+fn date_zip(d: Option<zip::DateTime>) -> Option<SystemTime> {
+    use chrono::TimeZone;
+    let d = d.filter(|d| (d.year(), d.month(), d.day()) != (1980, 1, 1))?;
+    chrono::Local.with_ymd_and_hms(d.year().into(), d.month().into(), d.day().into(), d.hour().into(), d.minute().into(), d.second().min(59).into()).earliest().map(Into::into)
+}
+

@@ -394,11 +394,7 @@ impl App {
         match a {
             SyncAct::AddFolder(path) => {
                 let snap = self.sync.snap.as_ref();
-                let lp = path.to_string_lossy().to_lowercase();
-                let clash = snap.into_iter().flat_map(|s| &s.folders).any(|f| {
-                    let r = f.path.to_string_lossy().to_lowercase();
-                    lp.starts_with(&r) || r.starts_with(&lp)
-                });
+                let clash = snap.into_iter().flat_map(|s| &s.folders).any(|f| crate::fsx::dedans(&path, &f.path) || crate::fsx::dedans(&f.path, &path));
                 if path.parent().is_none() || path.file_name().is_none_or(|n| crate::fsx::is_system_dir(&n.to_string_lossy().to_lowercase())) {
                     self.toast(tr!("Ce dossier ne peut pas être synchronisé (disque entier ou dossier système)"), true);
                 } else if clash {

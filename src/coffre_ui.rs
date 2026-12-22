@@ -242,7 +242,7 @@ impl App {
         let (tx, rx) = channel();
         self.coffre.travail = Some(rx);
         self.coffre.erreur = None;
-        let occupe = crate::occupe::Occupe::nouveau();
+        let occupe = crate::occupe::Occupe::du_coffre();
         std::thread::spawn(move || {
             let _occupe = occupe;
             let _ = tx.send(f());

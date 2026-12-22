@@ -1,7 +1,7 @@
 # Explorateur — stack technique (document de référence)
 
 Doc de référence du projet. La présentation publique (en anglais, avec les performances) est dans [README.md](README.md).
-Tout ce qui suit est relevé dans le code de `main` (version 0.6.0). Rapports de relecture (EGM) dans `egm/`,
+Tout ce qui suit est relevé dans le code de `main` (version 0.21.0). Rapports de relecture (EGM) dans `egm/`,
 hors dépôt.
 
 ## 1. But et direction
@@ -12,7 +12,7 @@ hors dépôt.
   Win+E et dossiers ouverts depuis le Bureau ou d'autres applis). Le Bureau et la barre des tâches restent à Windows.
 - **Principes** :
   - léger : rendu CPU sans contexte GPU (~40–45 Mo de RAM **sans** l'index global ; ~160 Mo juste après son
-    premier parcours, et il est activé par défaut ; exe unique de ~14 Mo) ;
+    premier parcours, et il est activé par défaut ; exe unique de ~21 Mo) ;
   - jamais bloquer l'interface : lectures de dossiers, contenus de fichiers, réseau, git, décodages et calculs
     lourds tournent sur des threads ; le fil de l'interface ne fait que des vérifications ponctuelles d'un seul
     chemin (existe-t-il, est-ce un dossier) après une action ou un événement ;
@@ -60,7 +60,9 @@ Profil release : `lto = "thin"`, `codegen-units = 4`, `strip = true`. En dev, d�
 | `src/commands.rs` | Liste des commandes de la palette Ctrl+K et de l'aide F1 (`App::commands`, `App::run_command`) |
 | `src/fsx.rs` | Lecture des dossiers, `Entry`, formats taille/date, types de fichiers ; **seule** liste des dossiers bruyants (`is_build_dir`, `is_system_dir`, `is_noisy_dir`) et **seule** boucle `FindFirstFileExW` (`for_each_entry`) |
 | `src/thumbs.rs` | Miniatures sur 2–4 threads, la demande la plus récente d'abord, 200 en attente au plus (décodeurs du socle + cache disque QOI, sinon fournisseur Windows) |
-| `src/ops.rs` | File d'opérations (copie, déplacement, corbeille, zip, conversion) avec annulation |
+| `src/ops.rs` | File d'opérations (copie, déplacement, renommage, corbeille, zip, conversion) avec annulation |
+| `src/copie.rs` | Copie, et déplacement d'un disque à l'autre : huit fils pour les petits fichiers, un seul pour les gros, « .partiel » jusqu'au dernier octet, seul ce qui a été copié est effacé |
+| `src/corbeille.rs` | Seule porte vers la Corbeille (jeter, restaurer, message clair) ; pendant les tests, un dossier temporaire la remplace |
 | `src/sizes.rs` | Taille des dossiers en parallèle (rayon + `fsx::for_each_entry`), cache des sous-dossiers réutilisé par les calculs suivants |
 | `src/spacemap.rs` | Carte de l'espace disque (E3) : arbre lu sur un thread, disposition « en carrés », dessin et clics |
 | `src/index.rs` | Index global des noms de fichiers (Ctrl+P) avec date de modification et taille approchée (un octet logarithmique pris sur le remplissage du nœud : 0 octet de plus ; la borne exacte est vérifiée sur le disque), sauvegardé sur disque (`EXPLIDX3`, v1 et v2 relues) |
@@ -486,12 +488,16 @@ les commits. Dépôt public `Desarrh/explorateur`.
   écran intégré (← → pour naviguer), sans erreur. On ne parle jamais directement au tube du lecteur.
 - Copier/couper/coller compatible Explorateur, glisser-déposer entrant et **sortant** (Bureau, Discord…).
   Copie et zip : l'élément choisi est suivi s'il est un lien, mais les liens et jonctions à l'intérieur sont
-  ignorés (pas de boucle).
+  ignorés (pas de boucle) ; déplacés vers un autre disque, ils sont recréés.
+- Un fichier refusé n'arrête pas les autres ; un déplacement qui ne passe pas en entier est défait à l'arrivée et
+  reste entier au départ. Fermer la fenêtre pendant une opération pose la question (`App::fermeture`).
 - Annulation (copie, déplacement, renommage, création, corbeille, zip, conversion). Renommages et annulations
-  en deux temps (noms temporaires) : les lots « décalés » (b→a, c→b) marchent, rien n'est jamais écrasé.
+  dans l'ordre qui libère les places (b→a, c→b), un nom temporaire pour les seuls échanges (a→b, b→a) ; rien n'est
+  jamais écrasé. Une annulation arrêtée (fichier utilisé) reste possible.
 - Zip / dézip, nouveau dossier/fichier, corbeille / suppression définitive, propriétés, ouvrir avec. Dézip
   entrée par entrée : chemins sûrs seulement, liens ignorés, 64 Go et l'espace libre au plus, chaque entrée
-  limitée à sa taille annoncée, annulable.
+  limitée à sa taille annoncée, annulable. Dates gardées dans les deux sens, marque « venu d'internet » recopiée
+  sur chaque fichier extrait.
 - Menu Windows natif complet (sous-menus « Envoyer vers », « Ouvrir avec » câblés).
 - Vue Dev : changements git (+/−), cases de commit, diff, commit, push, restauration, flux d'activité.
 - **Rafales d'agent** (E1) : dans l'activité en direct, vue « Passes » : les changements faits d'affilée
@@ -571,8 +577,8 @@ les commits. Dépôt public `Desarrh/explorateur`.
   écrasement (« nom (de ce PC).ext ») ; jonction impossible → dossier remis à sa place (sans fusion). Une jonction est
   vue comme un dossier par Git (un motif `resultats/` l'ignore toujours, vérifié par un test).
   Pastilles en liste (Check `add`, Refresh `live`, Warning `del`, Block `muted`) et « Par » (dernier PC, date) dans
-  l'aperçu. Fichiers déposés depuis une autre appli : déplacés sur le même disque, copiés ailleurs (Maj :
-  déplacer, Ctrl : copier), comme Windows (`app::drop_moves` ; Maj et Ctrl lus au moment du dépôt).
+  l'aperçu. Fichiers glissés, dans Files ou depuis une autre appli : déplacés sur le même disque, copiés ailleurs
+  (Maj : déplacer, Ctrl : copier), comme Windows (`app::drop_moves` ; Maj et Ctrl lus au moment du dépôt).
 
 ## 7. Intégrations
 

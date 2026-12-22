@@ -484,6 +484,13 @@ pub static OUVERT: std::sync::Mutex<Option<Ouvert>> = std::sync::Mutex::new(None
 pub static TEST_OUVERT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Écritures en arrière-plan, l'une après l'autre ; la plus récente gagne.
 static ECRITURE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+/// Numéro de la dernière version à écrire. Ne repart jamais de zéro : un coffre refermé puis
+/// rouvert verrait ses écritures prises pour de vieilles versions, et ignorées sans un mot.
+static VERSION: AtomicU64 = AtomicU64::new(0);
+
+fn version_suivante() -> u64 {
+    VERSION.fetch_add(1, Ordering::SeqCst) + 1
+}
 /// Dernière erreur d'écriture (affichée par l'interface).
 pub static ERREUR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -593,7 +600,7 @@ pub fn changer_mdp_ouvert(nouveau: &str) -> Result<(), String> {
 /// anciennes : elles ne peuvent plus remettre une version périmée (ancien mot de passe…).
 fn ecrire_maintenant(o: &mut Ouvert) -> Result<(), String> {
     let mut fait = ECRITURE.lock().unwrap_or_else(|e| e.into_inner());
-    o.generation += 1;
+    o.generation = version_suivante();
     o.coffre.enregistrer()?;
     o.modifie = false;
     *fait = o.generation;
@@ -605,10 +612,10 @@ pub fn enregistrer_plus_tard() {
     let mut g = ouvert();
     let Some(o) = g.as_mut().filter(|o| o.modifie) else { return };
     o.modifie = false;
-    o.generation += 1;
+    o.generation = version_suivante();
     let (copie, numero) = (o.coffre.copie(), o.generation);
     drop(g);
-    let occupe = crate::occupe::Occupe::nouveau();
+    let occupe = crate::occupe::Occupe::du_coffre();
     std::thread::spawn(move || {
         let _occupe = occupe;
         let mut fait = ECRITURE.lock().unwrap_or_else(|e| e.into_inner());
@@ -976,6 +983,39 @@ mod tests {
             assert!(Coffre::ouvrir_mdp(&p, "ancien").unwrap().is_none(), "ancien mot de passe remis par une écriture périmée");
             assert_eq!(Coffre::ouvrir_mdp(&p, "nouveau").unwrap().unwrap().contenu.notes.len(), 1);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Coffre refermé puis rouvert : ses enregistrements suivants arrivent aussi sur le disque.
+    #[test]
+    fn coffre_rouvert_enregistre_encore() {
+        let _seul = TEST_OUVERT.lock().unwrap_or_else(|e| e.into_inner());
+        let d = dossier("rouvert");
+        let p = d.join("a.coffre");
+        installer(Coffre::creer_avec(&p, "pw", RAPIDE).unwrap());
+        let ajouter = || {
+            let mut g = ouvert();
+            let o = g.as_mut().unwrap();
+            o.coffre.contenu.notes.push(factice().notes.remove(0));
+            o.modifie = true;
+            drop(g);
+            enregistrer_plus_tard();
+            // (laisse au fil d'écriture le temps de passer)
+            let t = std::time::Instant::now();
+            let n = ouvert().as_ref().unwrap().coffre.contenu.notes.len();
+            while Coffre::ouvrir_mdp(&p, "pw").unwrap().unwrap().contenu.notes.len() < n && t.elapsed().as_secs() < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        (0..3).for_each(|_| ajouter());
+        fermer();
+        installer(Coffre::ouvrir_mdp(&p, "pw").unwrap().unwrap());
+        for n in 4..=6 {
+            ajouter();
+            // lu sur le disque, coffre encore ouvert : c'est ce qu'un plantage laisserait
+            assert_eq!(Coffre::ouvrir_mdp(&p, "pw").unwrap().unwrap().contenu.notes.len(), n);
+        }
+        fermer();
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -415,6 +415,11 @@ impl Repo {
     pub fn autres_arbres(&self) -> impl Iterator<Item = &PathBuf> {
         self.arbres.iter().flatten().map(|a| &a.path).filter(|p| !p.starts_with(&self.root)).take(8)
     }
+    /// Anciens noms des fichiers renommés du prochain commit.
+    pub fn anciens(&self) -> Vec<String> {
+        self.changes.iter().filter(|c| !self.excluded.contains(&c.rel)).filter_map(|c| c.avant.clone()).collect()
+    }
+
     pub fn included(&self) -> Vec<String> {
         self.changes.iter().filter(|c| !self.excluded.contains(&c.rel)).map(|c| c.rel.clone()).collect()
     }
@@ -423,7 +428,8 @@ impl Repo {
 pub enum Confirm {
     Delete(Vec<PathBuf>),
     Doublons { lots: Vec<crate::doublons::Lot>, n: usize, octets: u64 },
-    Restore { rel: String, untracked: bool },
+    /// `jete` : pas dans le dernier commit, donc à la Corbeille.
+    Restore { rel: String, jete: bool },
     /// Restaurer toute une passe d'agent (E1).
     BurstRestore(u64),
 }
@@ -502,6 +508,7 @@ pub enum Action {
     TrashPaths(Vec<PathBuf>),
     SelectAll,
     GitSelect(String),
+    /// (fichier, ira à la Corbeille ?)
     GitRestoreAsk(String, bool),
     /// Rafales d'agent : afficher le diff d'une passe, demander sa restauration, la rétablir.
     BurstView(u64),
@@ -562,10 +569,22 @@ pub struct BatchRename {
 }
 
 enum LoadMsg {
-    Dir { tab: u64, generation: u64, res: Result<Vec<Entry>, String>, ms: f32 },
+    Dir { tab: u64, generation: u64, res: std::io::Result<Vec<Entry>>, ms: f32 },
     Search { tab: u64, generation: u64, batch: Vec<Entry>, done: bool },
     /// Contenu d'un dossier déplié.
     Enfants { tab: u64, parent: PathBuf, res: Result<Vec<Entry>, String> },
+}
+
+/// Fermer la fenêtre pendant une opération : la croix pose la question.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Fermeture {
+    #[default]
+    Non,
+    Question,
+    /// Finir, puis fermer (fenêtre réduite) ; reste ouverte si l'opération échoue.
+    Attend,
+    /// Opération arrêtée : fermer dès qu'elle a rendu la main.
+    Arret,
 }
 
 pub struct App {
@@ -601,13 +620,25 @@ pub struct App {
     repo_for: Option<PathBuf>,
     git_dirty_at: Option<Instant>,
     diff_dirty: bool,
-    pub progress: Option<(&'static str, usize, usize, String)>,
+    pub progress: Option<(&'static str, crate::copie::Avance)>,
     pub toast: Option<(String, Instant, bool)>,
     pub drives: Vec<fsx::Drive>,
     drives_at: Instant,
     pub confirm: Option<Confirm>,
     /// Opération arrêtée par un fichier utilisé : qui l'utilise, et « Réessayer ».
     pub blocage: Option<Box<crate::bloque::Blocage>>,
+    /// Fermeture demandée pendant une opération.
+    pub fermeture: Fermeture,
+    presence_at: Instant,
+    /// Numéro de la dernière recherche lancée.
+    recherches: u64,
+    /// Bouton de la barre des tâches laissé rouge (échec, fenêtre réduite) : à remettre au retour.
+    pub barre_rouge: bool,
+    /// Fichiers coupés en train d'être collés (demande n°) : le presse-papiers n'est vidé qu'une
+    /// fois qu'ils sont partis.
+    coupe: Option<(Vec<PathBuf>, u64)>,
+    /// Opérations finies depuis le début (même compte que `Ops::submit`).
+    ops_finies: u64,
     pub actions: Vec<Action>,
     /// Début du fichier texte affiché en aperçu (chemin, date, texte), lu sur un thread.
     pub preview_cache: Option<(PathBuf, Option<SystemTime>, Option<Arc<str>>)>,
@@ -731,6 +762,15 @@ pub const APP: &str = "Files";
 /// Nom d'avant le renommage (dossiers, instance).
 const ANCIEN: &str = "Explorateur";
 static NOM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Entre deux vérifications que le dossier affiché existe toujours.
+const PRESENCE: Duration = Duration::from_secs(2);
+
+/// Onglet à rouvrir ? Un dossier supprimé, non. Un disque absent ou un partage réseau, oui et sans
+/// attendre sa réponse : l'onglet dit lui-même s'il est introuvable, et revient avec le disque.
+fn onglet_garde(p: &Path) -> bool {
+    crate::recents::is_recents(p) || !fsx::disque_local(p) || p.is_dir()
+}
 
 /// Dépôt venant d'une autre appli : déplacer plutôt que copier ? Comme Windows : Maj = déplacer,
 /// Ctrl = copier, sinon déplacer sur le même disque et copier ailleurs (issue #1). Les touches sont
@@ -1004,6 +1044,12 @@ impl App {
             drives_at: Instant::now(),
             confirm: None,
             blocage: None,
+            fermeture: Default::default(),
+            presence_at: Instant::now(),
+            recherches: 0,
+            barre_rouge: false,
+            coupe: None,
+            ops_finies: 0,
             actions: vec![],
             preview_cache: None,
             preview_pending: None,
@@ -1028,7 +1074,7 @@ impl App {
         };
 
         if let Some(premiere) = premiere {
-            let mut dossiers: Vec<PathBuf> = dossiers.into_iter().filter(|p| p.is_dir() || crate::recents::is_recents(p)).collect();
+            let mut dossiers: Vec<PathBuf> = dossiers.into_iter().filter(|p| onglet_garde(p)).collect();
             if dossiers.is_empty() {
                 dossiers.push(dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\")));
             }
@@ -1048,7 +1094,7 @@ impl App {
         // Un fichier : ouvrir son dossier et le sélectionner.
         let show = arg.as_ref().filter(|p| p.is_file()).cloned();
         let arg = arg.and_then(|p| if p.is_file() { p.parent().map(PathBuf::from) } else { Some(p) });
-        let mut start: Vec<PathBuf> = app.s.tabs.iter().filter(|p| p.is_dir() || crate::recents::is_recents(p)).cloned().collect();
+        let mut start: Vec<PathBuf> = app.s.tabs.iter().filter(|p| onglet_garde(p)).cloned().collect();
         if let Some(a) = arg {
             start = vec![a];
             app.s.active = 0;
@@ -1326,7 +1372,7 @@ impl App {
         }
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let res = fsx::list_dir(&path).map_err(|e| e.to_string());
+            let res = fsx::list_dir(&path);
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             let _ = tx.send(LoadMsg::Dir { tab: id, generation, res, ms });
             ctx.request_repaint();
@@ -1584,7 +1630,11 @@ impl App {
     fn sync_watches(&mut self) {
         let Some(w) = self.watcher.as_mut() else { return };
         let mut want: HashMap<PathBuf, RecursiveMode> = HashMap::new();
-        for t in self.tabs.iter().filter(|t| !crate::recents::is_recents(&t.path)) {
+        // Dossier introuvable : rien à surveiller. Réseau : seulement une fois qu'il a répondu (la
+        // surveillance d'un partage muet bloquerait la fenêtre).
+        let watched = &self.watched;
+        let pret = |t: &Tab| t.error.is_none() && (!t.loading || watched.contains_key(&t.path) || fsx::disque_local(&t.path));
+        for t in self.tabs.iter().filter(|t| !crate::recents::is_recents(&t.path) && pret(t)) {
             // Dossiers dépliés : une seule surveillance, récursive. Une par dossier empêcherait de
             // renommer celui qui les contient (Windows refuse tant qu'un descendant est ouvert).
             let m = want.entry(t.path.clone()).or_insert(RecursiveMode::NonRecursive);
@@ -1655,6 +1705,9 @@ impl App {
         let gi = self.repo.as_ref().and_then(|r| r.ignore.clone());
         let sel_abs = self.repo.as_ref().and_then(|r| r.selected.as_ref().map(|s| r.root.join(s)));
         let arbres: Vec<PathBuf> = self.repo.iter().flat_map(|r| r.arbres.iter().flatten()).map(|a| a.path.clone()).filter(|a| Some(a) != root.as_ref()).collect();
+        if evs.iter().any(|e| e.1 == Act::Removed) {
+            self.ctx.request_repaint_after(PRESENCE); // (et si c'était tout le dossier ?)
+        }
         for (p, first) in evs {
             let in_tab = p.parent().map(|d| tab_dirs.contains(d)).unwrap_or(false);
             let comps: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
@@ -1770,6 +1823,20 @@ impl App {
         }
     }
 
+    /// Le dossier affiché a-t-il disparu ? La surveillance n'en dit rien : elle s'arrête avec lui.
+    fn verifier_presence(&mut self) {
+        if self.presence_at.elapsed() < PRESENCE {
+            return;
+        }
+        self.presence_at = Instant::now();
+        for i in [Some(self.active), self.split_other].into_iter().flatten() {
+            let t = &self.tabs[i];
+            if t.error.is_none() && !t.loading && !crate::recents::is_recents(&t.path) && fsx::disque_local(&t.path) && !t.path.exists() {
+                self.start_load(i);
+            }
+        }
+    }
+
     fn process_loads(&mut self) {
         let mut relire: Vec<(u64, PathBuf)> = Vec::new();
         while let Ok(msg) = self.load_rx.try_recv() {
@@ -1786,9 +1853,16 @@ impl App {
                             t.error = None;
                             relire.extend(t.deplies.iter().map(|d| (tab, d.clone())));
                         }
+                        // (un fichier, pas un dossier : chemin réseau ouvert sans le vérifier)
+                        Err(e) if e.raw_os_error() == Some(267) && t.path.is_file() => {
+                            let p = t.path.clone();
+                            t.error = Some(String::new());
+                            self.actions.extend([Action::Back, Action::Open(p)]);
+                        }
                         Err(e) => {
                             t.entries.clear();
-                            t.error = Some(e);
+                            t.deplies.clear();
+                            t.error = Some(crate::copie::raison(&e));
                         }
                     }
                     let keep: HashSet<PathBuf> = t.entries.iter().map(|e| e.path.clone()).collect();
@@ -1846,7 +1920,7 @@ impl App {
     fn lire_enfants(&self, tab: u64, parent: PathBuf) {
         let (tx, ctx) = (self.load_tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let res = fsx::list_dir(&parent).map_err(|e| e.to_string());
+            let res = fsx::list_dir(&parent).map_err(|e| crate::copie::raison(&e));
             let _ = tx.send(LoadMsg::Enfants { tab, parent, res });
             ctx.request_repaint();
         });
@@ -1868,9 +1942,11 @@ impl App {
     fn process_ops(&mut self) {
         while let Ok(ev) = self.ops.rx.try_recv() {
             match ev {
-                OpEvent::Progress { label, done, total, current } => self.progress = Some((label, done, total, current)),
-                OpEvent::Finished { label, errors, touched, undo, moved, blocage } => {
+                OpEvent::Progress { label, avance } => self.progress = Some((label, avance)),
+                OpEvent::Finished { label, errors, touched, undo, moved, mut blocage } => {
                     self.progress = None;
+                    self.ops_finies += 1;
+                    self.fin_du_couper();
                     self.follow_moves(&moved);
                     if let Some(d) = self.doublons.as_mut() {
                         d.retirer(&touched.iter().filter(|p| !p.exists()).collect());
@@ -1879,18 +1955,19 @@ impl App {
                         self.apply_path(p, None);
                         self.sizes.invalidate(p);
                     }
-                    if let Some(u) = undo {
-                        self.undo.push(u);
-                        if self.undo.len() > 100 {
-                            self.undo.remove(0);
-                        }
+                    match (undo, &mut blocage) {
+                        // (annulation arrêtée : reprise par « Réessayer », sinon remise dans la pile)
+                        (Some(u), Some(b)) if b.reprise.annulation() => b.annuler = Some(u),
+                        (Some(u), _) => self.empiler(u),
+                        _ => {}
                     }
                     self.sizes_for = None; // recalculer les tailles affichées
                     if blocage.is_some() {
+                        self.laisser_blocage();
                         self.blocage = blocage;
                     }
                     if errors.is_empty() {
-                        self.toast(tr!("{label} terminée", label = label), false);
+                        self.toast(tr!("{label} : fait", label = label), false);
                     } else {
                         self.toast(tr!("{label} : {erreurs}", label = label, erreurs = errors.join(" · ")), true);
                     }
@@ -1900,6 +1977,40 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Fichiers coupés puis collés : ceux qui sont partis quittent le presse-papiers, les autres y
+    /// restent, prêts à être recollés.
+    fn fin_du_couper(&mut self) {
+        let Some((fichiers, _)) = self.coupe.take_if(|c| c.1 == self.ops_finies) else { return };
+        if winx::get_files().is_none_or(|(f, cut)| !cut || f != fichiers) {
+            return; // (remplacé entre-temps)
+        }
+        let restent: Vec<PathBuf> = fichiers.iter().filter(|p| p.symlink_metadata().is_ok()).cloned().collect();
+        if restent.is_empty() {
+            winx::vider();
+        } else if restent.len() < fichiers.len() {
+            winx::set_files(&restent, true);
+        }
+    }
+
+    fn empiler(&mut self, u: crate::ops::Undo) {
+        self.undo.push(u);
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Question « Fichier utilisé » fermée sans réessayer.
+    pub fn laisser_blocage(&mut self) {
+        if let Some(u) = self.blocage.take().and_then(|b| b.annuler) {
+            self.empiler(u);
+        }
+    }
+
+    /// Fermer la fenêtre couperait-il quelque chose ? (`derniere` : Files s'arrête avec elle)
+    pub fn travaille(&self, derniere: bool) -> bool {
+        self.ops.occupe() || derniere && crate::occupe::a_finir()
     }
 
     fn process_git(&mut self) {
@@ -2203,7 +2314,10 @@ impl App {
         if !tab.recursive || filtre.vide() {
             return;
         }
-        let generation = tab.generation.wrapping_add(1_000_000 + tab.search.as_ref().map(|s| s.generation).unwrap_or(0));
+        // (un numéro par recherche : les derniers résultats de la précédente sont encore en route)
+        self.recherches += 1;
+        let generation = self.recherches;
+        let tab = self.tab_mut();
         let cancel = Arc::new(AtomicBool::new(false));
         tab.search = Some(Search { generation, results: vec![], running: true, cancel: cancel.clone() });
         let (id, root) = (tab.id, tab.path.clone());
@@ -2291,6 +2405,9 @@ impl App {
 
     /// Appelé à chaque image, avant le dessin.
     pub fn tick(&mut self) {
+        if std::mem::take(&mut self.barre_rouge) {
+            winx::BarreTaches::effacer(self.hwnd);
+        }
         // (recherche quotidienne : la première fenêtre ; les autres seulement dans Apparence)
         if (self.principale || self.apparence_ouverte) && self.maj.debut(&self.ctx) {
             self.s.maj = self.maj.reglages.clone();
@@ -2311,7 +2428,7 @@ impl App {
         }
         while let Ok(req) = self.inbox_rx.try_recv() {
             // (un disque peut arriver en « C:" » depuis une ancienne inscription du registre)
-            let p = PathBuf::from(req.trim().trim_end_matches('"'));
+            let p = fsx::chemin_saisi(&req);
             self.bring_front = true;
             // Un fichier (« Afficher dans le dossier » via le Shell, ou passé à une 2ᵉ instance) :
             // son dossier, dans l'onglet actif s'il le montre déjà, sinon dans un nouvel onglet.
@@ -2334,6 +2451,7 @@ impl App {
         self.thumbs.poll(&self.ctx);
         self.sysicons.poll(&self.ctx);
         self.process_loads();
+        self.verifier_presence();
         self.process_watch();
         self.process_ops();
         self.process_git();
@@ -2346,7 +2464,14 @@ impl App {
         self.coffre_tick();
         self.sync_watches();
         while let Ok(d) = self.drives_rx.try_recv() {
+            let nouveau = d.iter().any(|x| !self.drives.iter().any(|y| y.root == x.root));
             self.drives = d;
+            // Disque revenu : ses onglets se rouvrent.
+            for i in (0..self.tabs.len()).filter(|_| nouveau) {
+                if self.tabs[i].error.is_some() && !self.tabs[i].loading {
+                    self.start_load(i);
+                }
+            }
             self.drives_busy = false;
         }
         if self.drives_at.elapsed() > Duration::from_secs(10) {
@@ -2369,9 +2494,10 @@ impl App {
         // Taille des dossiers du dossier affiché (en arrière-plan) ; la carte de l'espace en a besoin aussi.
         if self.s.folder_sizes || (self.s.space_map && !self.s.dev) {
             if self.sizes.poll() {
-                let tri = self.s.sort == Sort::Size;
-                for t in self.tabs.iter_mut().filter(|t| tri || t.filter.contains(':')) {
-                    t.view_dirty = true;
+                for i in 0..self.tabs.len() {
+                    if self.sort_for(&self.tabs[i].path).0 == Sort::Size || self.tabs[i].filter.contains(':') {
+                        self.tabs[i].view_dirty = true;
+                    }
                 }
             }
             let t = self.tab();
@@ -2468,16 +2594,13 @@ impl App {
         if self.goto.is_some() || self.batch.is_some() || self.palette.is_open() || self.show_help || self.saisie_raccourci() {
             return;
         }
-        // Question posée : Échap la ferme, les raccourcis n'agissent pas derrière elle.
-        if self.blocage.is_some() && self.confirm.is_none() {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.blocage = None;
-            }
+        // Question posée : elle a le clavier (voir `ui::question`), rien n'agit derrière elle.
+        if self.question_posee() {
             return;
         }
         // Vue « Doublons » : les raccourcis agiraient sur la liste qu'elle cache (Suppr…).
         if self.doublons_visibles() {
-            if self.confirm.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.doublons_cacher();
             }
             return;
@@ -2789,7 +2912,8 @@ impl App {
     pub(crate) fn apply(&mut self, a: Action) {
         match a {
             Action::Navigate(p) => {
-                if p.is_dir() || crate::recents::is_recents(&p) {
+                // (réseau ou disque absent : l'onglet attend la réponse, pas la fenêtre)
+                if crate::recents::is_recents(&p) || !fsx::disque_local(&p) && p.is_absolute() || p.is_dir() {
                     self.navigate(p);
                 } else if p.exists() {
                     self.apply(Action::Open(p));
@@ -2983,9 +3107,11 @@ impl App {
                 };
                 {
                     if cut {
-                        self.ops.submit(Op::Move { srcs: files, dst });
-                        // Après un « couper », le presse-papiers ne doit plus resservir
-                        unsafe_clear_clipboard();
+                        // (vidé quand ils sont partis, pas avant : voir `fin_du_couper`)
+                        if self.coupe.as_ref().is_none_or(|c| c.0 != files) {
+                            self.ops.submit(Op::Move { srcs: files.clone(), dst });
+                            self.coupe = Some((files, self.ops.derniere()));
+                        }
                     } else {
                         self.ops.submit(Op::Copy { srcs: files, dst });
                     }
@@ -3030,7 +3156,7 @@ impl App {
                     self.toast(tr!("« {nom} » existe déjà", nom = new_name), true);
                     return;
                 }
-                match std::fs::rename(&r.path, &target) {
+                match crate::copie::renommer(&r.path, &target) {
                     Ok(()) => {
                         self.follow_moves(&[(r.path.clone(), target.clone())]);
                         self.undo.push(crate::ops::Undo::Moved(vec![(r.path.clone(), target.clone())]));
@@ -3052,7 +3178,7 @@ impl App {
                     self.toast(tr!("Impossible dans « Récents »"), true);
                     return;
                 }
-                let p = fsx::unique_name(&dir, if folder { tr!("Nouveau dossier") } else { tr!("Nouveau fichier.txt") });
+                let p = fsx::nom_libre(&dir, if folder { tr!("Nouveau dossier") } else { tr!("Nouveau fichier.txt") }, folder, &|_| false);
                 let r = if folder { std::fs::create_dir(&p) } else { std::fs::write(&p, b"") };
                 match r {
                     Ok(()) => {
@@ -3110,11 +3236,9 @@ impl App {
                 if paths.is_empty() {
                     return;
                 }
-                if copy {
-                    self.ops.submit(Op::Copy { srcs: paths, dst });
-                } else {
-                    self.ops.submit(Op::Move { srcs: paths, dst });
-                }
+                // (même règle que Windows et qu'un dépôt venu d'une autre appli)
+                let maj = self.ctx.input(|i| i.modifiers.shift);
+                self.ops.submit(if drop_moves(&paths, &dst, maj, copy) { Op::Move { srcs: paths, dst } } else { Op::Copy { srcs: paths, dst } });
             }
             Action::Refresh => {
                 let i = self.active;
@@ -3174,7 +3298,7 @@ impl App {
                 }
                 self.request_diff();
             }
-            Action::GitRestoreAsk(rel, untracked) => self.confirm = Some(Confirm::Restore { rel, untracked }),
+            Action::GitRestoreAsk(rel, jete) => self.confirm = Some(Confirm::Restore { rel, jete }),
             Action::BurstView(id) => {
                 if self.burst_view == Some(id) {
                     self.burst_view = None;
@@ -3193,7 +3317,7 @@ impl App {
                         return;
                     }
                     r.busy = Some("Commit…");
-                    self.git.send(git::Req::Commit { root: r.root.clone(), files, msg: r.msg.trim().to_string() });
+                    self.git.send(git::Req::Commit { root: r.root.clone(), files, anciens: r.anciens(), msg: r.msg.trim().to_string() });
                 }
             }
             Action::GitPush => {
@@ -3239,7 +3363,7 @@ impl App {
             Action::Unzip(zip) => {
                 let dir = zip.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                 let stem = zip.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Archive".into());
-                let dst = fsx::unique_name(&dir, &stem);
+                let dst = fsx::nom_libre(&dir, &stem, true, &|_| false);
                 self.ops.submit(Op::Unzip { zip, dst });
             }
             Action::ToggleSplit => {
@@ -3354,9 +3478,10 @@ impl App {
                 }
                 self.ops.submit(Op::Delete(paths));
             }
-            Some(Confirm::Restore { rel, untracked }) => {
+            Some(Confirm::Restore { rel, .. }) => {
                 if let Some(r) = &self.repo {
-                    self.git.send(git::Req::Restore { root: r.root.clone(), rel, untracked });
+                    let avant = r.changes.iter().find(|c| c.rel == rel).and_then(|c| c.avant.clone());
+                    self.git.send(git::Req::Restore { root: r.root.clone(), rel, avant });
                 }
             }
             Some(Confirm::Doublons { lots, .. }) => self.ops.submit(Op::Doublons(lots)),
@@ -3407,23 +3532,16 @@ impl App {
         self.is_default = winx::default_explorer::is_enabled();
     }
 
+    pub fn question_posee(&self) -> bool {
+        self.confirm.is_some() || self.blocage.is_some() || self.fermeture == Fermeture::Question
+    }
+
     pub fn cancel_ops(&self) {
         self.ops.cancel.store(true, Ordering::Relaxed);
     }
 
     pub fn git_kind(&self, p: &Path) -> Option<git::Kind> {
         self.repo.as_ref().and_then(|r| r.by_path.get(p).copied())
-    }
-}
-
-#[cfg(windows)]
-fn unsafe_clear_clipboard() {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) != 0 {
-            EmptyClipboard();
-            CloseClipboard();
-        }
     }
 }
 

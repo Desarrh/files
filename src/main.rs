@@ -13,6 +13,8 @@ mod coffre;
 mod coffre_ui;
 mod commands;
 mod commentaires;
+mod copie;
+mod corbeille;
 mod extras;
 mod filtre;
 mod fsx;
@@ -39,6 +41,8 @@ mod telephone;
 mod telephone_ui;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fichiers;
 mod thumbs;
 mod ui;
 mod viewer;
@@ -342,6 +346,54 @@ impl Runner {
         }
     }
 
+    /// La croix. Une opération en cours : la fenêtre demande quoi en faire.
+    fn demander_fermeture(&mut self, el: &ActiveEventLoop, i: usize) {
+        let seule = self.fenetres.len() == 1;
+        let f = &mut self.fenetres[i];
+        if !f.app.travaille(seule) {
+            return self.fermer_vraiment(el, i);
+        }
+        if f.app.fermeture != app::Fermeture::Arret {
+            f.app.ops.rate.store(false, std::sync::atomic::Ordering::SeqCst);
+            f.app.fermeture = app::Fermeture::Question;
+            winx::restore_no_activate(f.app.hwnd);
+            f.gfx.window.request_redraw();
+        }
+    }
+
+    fn fermer_vraiment(&mut self, el: &ActiveEventLoop, i: usize) {
+        if self.fenetres.len() > 1 {
+            return self.fermer(i);
+        }
+        self.save();
+        el.exit();
+    }
+
+    /// Fermeture en attente : l'opération est-elle finie ? (ici et non au dessin : une fenêtre
+    /// réduite ne se dessine pas)
+    fn suivre_fermeture(&mut self, el: &ActiveEventLoop, i: usize) {
+        let seule = self.fenetres.len() == 1;
+        let f = &mut self.fenetres[i];
+        let etat = f.app.fermeture;
+        if etat == app::Fermeture::Attend && f.gfx.window.is_minimized() == Some(false) && !socle::testmode::enabled() {
+            f.gfx.window.set_minimized(true);
+        }
+        if etat == app::Fermeture::Non || f.app.travaille(seule) {
+            return;
+        }
+        // Échec : la fenêtre reste, avec son message.
+        if etat != app::Fermeture::Arret && f.app.ops.rate.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            f.app.fermeture = app::Fermeture::Non;
+            if etat == app::Fermeture::Attend {
+                winx::BarreTaches::erreur(f.app.hwnd);
+                f.app.barre_rouge = true;
+            }
+            f.gfx.window.request_redraw();
+            return;
+        }
+        self.fermer_vraiment(el, i);
+    }
+
     /// Ferme une fenêtre (pas la dernière : c'est l'appli qui se ferme alors).
     fn fermer(&mut self, i: usize) {
         let f = self.fenetres.remove(i);
@@ -397,15 +449,10 @@ impl ApplicationHandler<UserEvent> for Runner {
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(i) = self.rang(id) else { return };
-        let seule = self.fenetres.len() == 1;
         let f = &mut self.fenetres[i];
         let resp = f.gfx.egui.on_window_event(&f.gfx.window, &event);
         match event {
-            WindowEvent::CloseRequested if !seule => self.fermer(i),
-            WindowEvent::CloseRequested => {
-                self.save();
-                el.exit();
-            }
+            WindowEvent::CloseRequested => self.demander_fermeture(el, i),
             WindowEvent::RedrawRequested => {
                 let mesure = if i == 0 { &mut self.mesure } else { &mut None };
                 f.paint(&mut self.started, mesure);
@@ -416,6 +463,10 @@ impl ApplicationHandler<UserEvent> for Runner {
             _ => {
                 if matches!(event, WindowEvent::Focused(true)) {
                     self.active = f.app.id;
+                    // (fenêtre rouverte avant la fin : la question revient)
+                    if f.app.fermeture == app::Fermeture::Attend {
+                        f.app.fermeture = app::Fermeture::Question;
+                    }
                 }
                 if resp.repaint {
                     f.gfx.window.request_redraw();
@@ -458,7 +509,8 @@ impl ApplicationHandler<UserEvent> for Runner {
             UserEvent::Ouvrir(quoi) if !self.fenetres.is_empty() => {
                 let i = self.rang_actif();
                 let f = &mut self.fenetres[i];
-                let p = std::path::PathBuf::from(quoi.trim().trim_end_matches('"'));
+                let p = fsx::chemin_saisi(&quoi);
+                f.app.fermeture = app::Fermeture::Non; // (on s'en sert de nouveau)
                 // Sans onglets, chaque ouverture a sa fenêtre (« au premier plan » seul : rien à ouvrir)
                 if !f.app.s.onglets && p.exists() {
                     let (dossier, montrer) = if p.is_file() { (p.parent().map(Into::into).unwrap_or_default(), Some(p)) } else { (p, None) };
@@ -478,6 +530,9 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        for i in (0..self.fenetres.len()).rev() {
+            self.suivre_fermeture(el, i);
+        }
         let now = Instant::now();
         for f in &mut self.fenetres {
             if f.next_repaint.is_some_and(|t| t <= now) {
@@ -485,7 +540,9 @@ impl ApplicationHandler<UserEvent> for Runner {
                 f.gfx.window.request_redraw();
             }
         }
-        el.set_control_flow(match self.fenetres.iter().filter_map(|f| f.next_repaint).min() {
+        // (envoi au téléphone, commit… : ils ne préviennent pas tous en finissant)
+        let ferme = self.fenetres.iter().any(|f| f.app.fermeture != app::Fermeture::Non).then(|| now + std::time::Duration::from_secs(1));
+        el.set_control_flow(match self.fenetres.iter().filter_map(|f| f.next_repaint).chain(ferme).min() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });

@@ -27,6 +27,10 @@ impl Kind {
             Kind::Conflict => tr!("conflit"),
         }
     }
+    /// Pas dans le dernier commit (sous ce nom) : « Restaurer » le met à la Corbeille.
+    pub fn nouveau(self) -> bool {
+        matches!(self, Kind::Untracked | Kind::Added | Kind::Renamed)
+    }
     pub fn letter(self) -> &'static str {
         match self {
             Kind::Modified => "M",
@@ -42,6 +46,8 @@ impl Kind {
 #[derive(Clone, Debug)]
 pub struct Change {
     pub rel: String,
+    /// Ancien nom (fichier renommé).
+    pub avant: Option<String>,
     pub kind: Kind,
     pub plus: Option<u32>,
     pub minus: Option<u32>,
@@ -82,9 +88,11 @@ pub enum Req {
     Detect(PathBuf),
     Status(PathBuf),
     Diff { root: PathBuf, rel: String, untracked: bool },
-    Commit { root: PathBuf, files: Vec<String>, msg: String },
+    /// `anciens` : noms d'avant des fichiers renommés, à retirer dans le même commit.
+    Commit { root: PathBuf, files: Vec<String>, anciens: Vec<String>, msg: String },
     Push(PathBuf),
-    Restore { root: PathBuf, rel: String, untracked: bool },
+    /// `avant` : ancien nom, pour un fichier renommé.
+    Restore { root: PathBuf, rel: String, avant: Option<String> },
     Init(PathBuf),
     /// Arbres de travail du dépôt, avec leur nombre de changements.
     Arbres(PathBuf),
@@ -229,14 +237,8 @@ fn handle(req: Req) -> Resp {
             lines.retain(|l| l.kind != LineKind::File); // le nom est déjà dans l'en-tête
             Resp::Diff { rel, lines }
         }
-        Req::Commit { root, files, msg } => {
-            let mut c = git(&root);
-            c.args(["add", "-A", "--"]).args(&files);
-            let r = out(c).and_then(|_| {
-                let mut c = git(&root);
-                c.args(["commit", "-m", &msg, "--"]).args(&files);
-                out(c)
-            });
+        Req::Commit { root, files, anciens, msg } => {
+            let r = commiter(&root, &files, &anciens, &msg);
             done("Commit", r, root)
         }
         Req::Push(root) => {
@@ -250,14 +252,8 @@ fn handle(req: Req) -> Resp {
             };
             done("Push", r, root)
         }
-        Req::Restore { root, rel, untracked } => {
-            let r = if untracked {
-                trash::delete(root.join(&rel)).map(|_| String::new()).map_err(|e| e.to_string())
-            } else {
-                let mut c = git(&root);
-                c.args(["restore", "--source=HEAD", "--staged", "--worktree", "--", &rel]);
-                out(c)
-            };
+        Req::Restore { root, rel, avant } => {
+            let r = restaurer(&root, &rel, avant.as_deref());
             done(tr!("Restauration"), r, root)
         }
         Req::Init(root) => {
@@ -631,7 +627,7 @@ pub fn burst_restore(
     for f in outside {
         let p = abs(root, f);
         match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.is_file() && may_remove.contains(f) => trash::delete(&p).map_err(|e| tr!("{name} : {e}", name = f, e = e))?,
+            Ok(m) if m.is_file() && may_remove.contains(f) => crate::corbeille::jeter(std::slice::from_ref(&p))?,
             Ok(m) if m.is_dir() && may_remove.contains(f) => dirs.push(p),
             Ok(_) => kept += 1,
             Err(_) => {}
@@ -646,6 +642,50 @@ pub fn burst_restore(
     let mut raw: Vec<String> = before.raw;
     raw.extend(after.raw);
     Ok(Restored { undo: before.tree, post: after.tree, kept, raw })
+}
+
+/// Commit de ces fichiers, et d'eux seuls. Les noms passent par l'entrée standard : en arguments,
+/// Windows refuse au-delà de 32 000 caractères (≈ 600 fichiers).
+fn commiter(root: &Path, files: &[String], anciens: &[String], msg: &str) -> Result<String, String> {
+    const LISTE: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    let mut c = git(root);
+    c.args(["add", "-A"]).args(LISTE);
+    out_stdin(c, &nul_list(files))?;
+    let mut c = git(root);
+    c.args(["commit", "-m", msg]).args(LISTE);
+    out_stdin(c, &nul_list(&[files, anciens].concat()))
+}
+
+/// Annule les changements d'un fichier : retour au dernier commit. S'il n'y était pas (nouveau,
+/// ajouté, ou renommé), il va à la Corbeille, et l'ancien nom revient.
+fn restaurer(root: &Path, rel: &str, avant: Option<&str>) -> Result<String, String> {
+    let commite = |f: &str| {
+        let mut c = git(root);
+        c.args(["cat-file", "-e", &format!("HEAD:{f}")]);
+        out(c).is_ok()
+    };
+    let remettre = |f: &str| {
+        let mut c = git(root);
+        c.args(["restore", "--source=HEAD", "--staged", "--worktree", "--", f]);
+        out(c)
+    };
+    if commite(rel) {
+        return remettre(rel);
+    }
+    if let Some(a) = avant {
+        if abs(root, a).symlink_metadata().is_ok() {
+            return Err(tr!("{name} existe déjà", name = a));
+        }
+        remettre(a)?;
+    }
+    let p = abs(root, rel);
+    if p.symlink_metadata().is_ok() {
+        crate::corbeille::jeter(std::slice::from_ref(&p))?;
+    }
+    // (s'il était ajouté à l'index ; sinon git n'a rien à oublier)
+    let mut c = git(root);
+    c.args(["rm", "--cached", "-f", "-q", "--ignore-unmatch", "--", rel]);
+    out(c)
 }
 
 fn done(what: &'static str, r: Result<String, String>, root: PathBuf) -> Resp {
@@ -710,18 +750,20 @@ fn status(root: PathBuf) -> Resp {
         let x = rec.as_bytes()[0] as char;
         let y = rec.as_bytes()[1] as char;
         let rel = rec[3..].to_string();
+        let mut avant = None;
         let kind = match (x, y) {
             ('?', '?') => Kind::Untracked,
             ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => Kind::Conflict,
-            ('R', _) | ('C', _) => {
-                recs.next(); // chemin d'origine
+            ('R' | 'C', _) | (_, 'R' | 'C') => {
+                // chemin d'origine (une copie, elle, laisse l'original en place)
+                avant = recs.next().filter(|_| x == 'R' || y == 'R').map(Into::into);
                 Kind::Renamed
             }
             ('D', _) | (_, 'D') => Kind::Deleted,
             ('A', _) => Kind::Added,
             _ => Kind::Modified,
         };
-        changes.push(Change { rel, kind, plus: None, minus: None });
+        changes.push(Change { rel, avant, kind, plus: None, minus: None });
     }
     // Lignes ajoutées / supprimées
     let mut stats: HashMap<String, (u32, u32)> = HashMap::new();

@@ -35,7 +35,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 
 | | |
 |---|---|
-| Executable | ~18 MB, single file |
+| Executable | ~21 MB, single file |
 | Memory, normal use | **~40–45 MB** (30 MB private in the headless 10,000-file benchmark) |
 | Show a 10,000-file folder | ~40–60 ms to the first full frame, 2–4 ms per frame afterwards |
 | Memory with the global search index (~2 M files) | ~160 MB right after the first scan (~80 MB of index) — can be turned off |
@@ -127,8 +127,11 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   recycle bin, zip, unzip, conversions
 - **File in use?** When something can't be copied, moved, renamed or deleted because another program has it open, Files
   names that program and offers to try again (only what is left). It never closes a program
-- Background queue with progress and cancel; zip / unzip (safe paths only, size checked against free space)
-- Files dropped from another app follow Windows' rule: moved on the same drive, copied to another drive;
+- Background queue with progress and cancel; zip / unzip (safe paths only, size checked against free space, dates and the
+  "downloaded from the internet" mark kept)
+- **Nothing half-done**: a large file keeps a `.partiel` ending until its last byte, moving to another drive only deletes what
+  was copied and has not changed since, one refused file does not stop the others, and closing the window during a copy asks first
+- Drag and drop follows Windows' rule: moved on the same drive, copied to another drive;
   hold <kbd>Shift</kbd> to move, <kbd>Ctrl</kbd> to copy
 - Full native Windows context menu (7-Zip, Git, "Send to"…) with <kbd>Shift</kbd>+right-click
 - Open with, properties, terminal here, VS Code, **"Open Claude Code here"** (opens a new session in the Claude desktop app)
@@ -271,6 +274,8 @@ Shared code (theme, icons, widgets, image decoders, settings, single instance, s
 | `src/bursts.rs` | Agent passes (grouping, snapshots) |
 | `src/thumbs.rs` | Thumbnails (socle decoders + disk cache, Windows thumbnail provider) |
 | `src/ops.rs` | File operation queue with undo |
+| `src/copie.rs` | Copy, and move between drives (several threads, nothing half-done) |
+| `src/corbeille.rs` | Recycle Bin (a temporary folder stands in for it during tests) |
 | `src/commentaires.rs` | Comments on a diff, turned into a request for an agent |
 | `src/git.rs` | Git worktrees, status, diff, commit, push, pass snapshots |
 | `src/places.rs` | Sidebar: custom quick access, pinned groups, color labels |
@@ -284,7 +289,7 @@ Shared code (theme, icons, widgets, image decoders, settings, single instance, s
 | `src/fsx.rs` | Directory reading, file types, the one list of noisy folders |
 | `src/doublons.rs`, `src/doublons_ui.rs` | Duplicate finder (search, checks before the Recycle Bin, view) |
 | `src/viewer.rs` | Lecteur universel link (open, quick look, `--formats`, `--convert`) |
-| `src/tests.rs` | Unit tests, benchmarks and headless screenshots |
+| `src/tests.rs`, `src/tests_fichiers.rs` | Unit tests, benchmarks and headless screenshots |
 
 ## Known limitations
 

@@ -85,15 +85,17 @@ pub fn color_key(p: &Path) -> String {
 }
 
 /// Remplace le préfixe `old` par `new` dans `p` (le chemin lui-même ou ce qu'il contient).
-fn moved(p: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
-    let (ps, os) = (p.to_string_lossy().to_lowercase(), old.to_string_lossy().to_lowercase());
-    if ps == os {
-        return Some(new.to_path_buf());
+pub fn moved(p: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    // (morceau par morceau : « İ » ou « ẞ » n'ont pas la même longueur en minuscules)
+    let bas = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let mut reste = p.components();
+    for o in old.components() {
+        if bas(reste.next()?) != bas(o) {
+            return None;
+        }
     }
-    let rest = ps.strip_prefix(&os)?.strip_prefix('\\')?;
-    // (reprend la vraie casse de la fin du chemin)
-    let tail = &p.to_string_lossy()[p.to_string_lossy().len() - rest.len()..];
-    Some(new.join(tail))
+    let reste = reste.as_path();
+    Some(if reste.as_os_str().is_empty() { new.to_path_buf() } else { new.join(reste) })
 }
 
 impl App {

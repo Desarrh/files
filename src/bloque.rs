@@ -9,6 +9,8 @@ pub struct Blocage {
     pub programmes: Vec<String>,
     /// Ce qu'il reste à faire.
     pub reprise: crate::ops::Op,
+    /// Annulation (Ctrl+Z) arrêtée : ce qui revient dans la pile si on laisse tomber.
+    pub annuler: Option<crate::ops::Undo>,
 }
 
 /// L'erreur dit-elle que le fichier est utilisé par un autre programme ?

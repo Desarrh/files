@@ -244,22 +244,72 @@ fn kind_label_en(e: &Entry) -> String {
     }
 }
 
+/// Chemin complet au format `\\?\` : plus de 260 caractères permis. Derrière ce préfixe Windows ne
+/// comprend plus « / » : les barres sont redressées. Un chemin relatif ressort tel quel.
+pub fn verbatim(p: &Path) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") || !p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let s = s.replace('/', r"\");
+    match s.strip_prefix(r"\\") {
+        Some(unc) => PathBuf::from(format!(r"\\?\UNC\{unc}")),
+        None => PathBuf::from(format!(r"\\?\{s}")),
+    }
+}
+
+/// Chemin tapé, collé ou reçu d'un autre programme : guillemets retirés, « / » acceptés, « D: » =
+/// racine du disque.
+pub fn chemin_saisi(s: &str) -> PathBuf {
+    let s = s.trim().trim_matches('"').replace('/', r"\");
+    if s.len() == 2 && s.ends_with(':') { PathBuf::from(s + r"\") } else { PathBuf::from(s) }
+}
+
+/// `p` est-il `d`, ou dedans ? (sans tenir compte de la casse)
+pub fn dedans(p: &Path, d: &Path) -> bool {
+    p.ancestors().any(|a| crate::app::same_path(a, d))
+}
+
+/// Disque de ce PC, présent : une question à son sujet répond tout de suite. Ni réseau (un partage
+/// muet fait attendre 20 s), ni disque absent.
+pub fn disque_local(p: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let b = s.as_bytes();
+    if b.len() < 2 || b[1] != b':' {
+        return false;
+    }
+    let racine = [b[0] as u16, b':' as u16, b'\\' as u16, 0];
+    matches!(unsafe { GetDriveTypeW(racine.as_ptr()) }, 2 | 3 | 5 | 6) // amovible, fixe, optique, mémoire
+}
+
 /// Nom libre dans `dir` : « nom », « nom (2) », « nom (3) »…
 pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
+    nom_libre(dir, name, false, &|_| false)
+}
+
+/// Le même, pour un dossier (« Projet 2.0 » n'a pas d'extension) et sans les noms déjà `promis`.
+pub fn nom_libre(dir: &Path, name: &str, dossier: bool, promis: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let libre = |p: &Path| p.symlink_metadata().is_err() && !promis(p);
     let cand = dir.join(name);
-    if !cand.exists() {
+    if libre(&cand) {
         return cand;
     }
-    let p = Path::new(name);
-    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    for i in 2.. {
-        let c = dir.join(format!("{stem} ({i}){ext}"));
-        if !c.exists() {
-            return c;
-        }
+    let (stem, ext) = if dossier { (name, "") } else { couper_nom(name) };
+    (2..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|c| libre(c)).unwrap()
+}
+
+/// « photo.jpg » → (« photo », « .jpg ») ; « a.tar.gz » → (« a », « .tar.gz »).
+pub fn couper_nom(name: &str) -> (&str, &str) {
+    let point = match name.rfind('.') {
+        Some(i) if i > 0 => i,
+        _ => return (name, ""),
+    };
+    match name[..point].rfind('.') {
+        Some(j) if j > 0 && name[j..point].eq_ignore_ascii_case(".tar") => name.split_at(j),
+        _ => name.split_at(point),
     }
-    unreachable!()
 }
 
 pub fn read_text_preview(path: &Path, max: usize) -> Option<String> {
@@ -339,15 +389,8 @@ pub fn for_each_entry(dir: &Path, mut f: impl FnMut(&Found)) {
         FIND_FIRST_EX_LARGE_FETCH, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindExInfoBasic, FindExSearchNameMatch,
         FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
     };
-    // Préfixe \\?\ : chemins de plus de 260 caractères.
-    let s = dir.as_os_str().to_string_lossy();
-    let pattern = if s.starts_with(r"\\?\") {
-        format!(r"{}\*", s.trim_end_matches('\\'))
-    } else if let Some(unc) = s.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{}\*", unc.trim_end_matches('\\'))
-    } else {
-        format!(r"\\?\{}\*", s.trim_end_matches('\\'))
-    };
+    let s = verbatim(dir).to_string_lossy().into_owned();
+    let pattern = format!(r"{}\*", s.trim_end_matches('\\'));
     let wide: Vec<u16> = std::ffi::OsStr::new(&pattern).encode_wide().chain(std::iter::once(0)).collect();
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     let h = unsafe {

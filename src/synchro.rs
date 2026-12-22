@@ -1114,10 +1114,10 @@ pub fn find_conflicts(root: &Path) -> Vec<Conflict> {
 /// « nom (de APPAREIL).ext » et tout est gardé.
 pub fn resolve(c: &Conflict, choice: Resolve, device_name: &str) -> Result<(), String> {
     match choice {
-        Resolve::KeepMine => trash::delete(&c.copy).map_err(|e| e.to_string()),
+        Resolve::KeepMine => crate::corbeille::jeter(std::slice::from_ref(&c.copy)),
         Resolve::KeepTheirs => {
             if c.original.exists() {
-                trash::delete(&c.original).map_err(|e| e.to_string())?;
+                crate::corbeille::jeter(std::slice::from_ref(&c.original))?;
             }
             std::fs::rename(&c.copy, &c.original).map_err(|e| e.to_string())
         }

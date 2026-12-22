@@ -144,6 +144,7 @@ impl App {
         self.draw_drag_ghost(ui);
         self.draw_confirm(ui);
         self.draw_blocage(ui);
+        self.draw_fermeture(ui);
         self.draw_sync_windows(ui);
         self.draw_share_windows(ui);
         self.draw_coffre(ui);
@@ -247,6 +248,26 @@ impl App {
         self.apparence_ouverte = open;
     }
 
+    /// Taille totale, dossiers compris. « … » : des dossiers sont encore en calcul. Sans la taille des
+    /// dossiers (réglage), celle des fichiers seuls ; rien à dire s'il n'y en a pas.
+    pub fn total<'a>(&self, elements: impl Iterator<Item = &'a fsx::Entry>) -> Option<String> {
+        let (mut octets, mut fichiers, mut inconnus) = (0u64, 0usize, 0usize);
+        for e in elements {
+            if !e.is_dir {
+                (octets, fichiers) = (octets + e.size, fichiers + 1);
+            } else if let Some(t) = self.sizes.map.get(&e.path) {
+                (octets, fichiers) = (octets + t, fichiers + 1);
+            } else {
+                inconnus += 1;
+            }
+        }
+        match (inconnus, self.s.folder_sizes) {
+            (0, _) | (_, false) => (fichiers > 0).then(|| fsx::human_size(octets)),
+            _ if octets == 0 => Some("…".into()),
+            _ => Some(format!("{}…", fsx::human_size(octets))),
+        }
+    }
+
     /// En-tête de la zone principale : nom du dossier, nombre d'éléments et taille des fichiers.
     fn draw_head(&mut self, ui: &mut Ui) {
         let p = self.pal;
@@ -256,7 +277,7 @@ impl App {
             None if t.arbre && !t.deplies.is_empty() => (t.title(), t.view.iter().filter(|&&i| t.entries.get(i).is_some_and(|e| e.niveau == 0)).count()),
             None => (t.title(), t.view.len()),
         };
-        let files: u64 = if t.search.is_none() { t.view.iter().filter_map(|&i| t.entries.get(i)).filter(|e| !e.is_dir && e.niveau == 0).map(|e| e.size).sum() } else { 0 };
+        let taille = if t.search.is_none() { self.total(t.view.iter().filter_map(|&i| t.entries.get(i)).filter(|e| e.niveau == 0)) } else { None };
         // titre centré à 26 du haut, cartes à 54 (maquette A)
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 49.0), Sense::hover());
         let rect = Rect::from_min_size(rect.min, vec2(rect.width(), 52.0));
@@ -266,9 +287,9 @@ impl App {
         let x = rect.left() + 20.0;
         paint_text_left(ui, rect, x, &title, font, p.text, w);
         let mut meta = tr!("{n} élément|{n} éléments", n = n);
-        if files > 0 {
+        if let Some(taille) = taille {
             meta += " · ";
-            meta += &fsx::human_size(files);
+            meta += &taille;
         }
         paint_text_left(ui, rect.translate(vec2(0.0, 1.0)), x + w + 18.0, &meta, FontId::proportional(12.5), p.muted, (rect.width() - w - 54.0).max(0.0));
     }
@@ -757,7 +778,7 @@ impl App {
                 let t = &mut self.tabs[ai];
                 t.address = None;
                 let g = g.trim().trim_matches('"').to_string();
-                let path = if g == "~" { dirs::home_dir().unwrap_or_default() } else { PathBuf::from(g) };
+                let path = if g == "~" { dirs::home_dir().unwrap_or_default() } else { fsx::chemin_saisi(&g) };
                 self.actions.push(Action::Navigate(path));
             } else if cancel {
                 self.tabs[ai].address = None;
@@ -894,11 +915,14 @@ impl App {
                         }
                     }
                     if !sel.is_empty() {
-                        let size: u64 = t.source().iter().filter(|e| t.selected.contains(&e.path)).map(|e| e.size).sum();
                         if !txt.is_empty() {
                             txt += " · ";
                         }
-                        txt += &tr!("{n} sélectionné · {taille}|{n} sélectionnés · {taille}", n = sel.len(), taille = fsx::human_size(size));
+                        txt += &tr!("{n} sélectionné|{n} sélectionnés", n = sel.len());
+                        if let Some(taille) = self.total(t.source().iter().filter(|e| t.selected.contains(&e.path))) {
+                            txt += " · ";
+                            txt += &taille;
+                        }
                     }
                     if !txt.is_empty() {
                         ui.add(egui::Label::new(RichText::new(txt).color(p.muted).size(12.0)).truncate());
@@ -908,9 +932,9 @@ impl App {
                         ui.painter().circle_filled(r.center(), 3.0, p.live);
                         resp.on_hover_text(tr!("Suivi en direct"));
                     }
-                    if let Some((label, done, total, cur)) = &self.progress {
-                        let frac = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
-                        ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(format!("{label} {done}/{total} — {cur}")));
+                    if let Some((label, a)) = &self.progress {
+                        let compte = if a.total > 1 { format!(" {}/{}", a.fait, a.total) } else { String::new() };
+                        ui.add(egui::ProgressBar::new(a.part()).desired_width(140.0).text(format!("{label}{compte} — {}", a.nom)));
                         if ui.small_button(tr!("Annuler")).clicked() {
                             self.cancel_ops();
                         }
@@ -1596,9 +1620,9 @@ impl App {
             return;
         }
         if doublons.is_none() && sel.len() > 1 {
-            let size: u64 = t.source().iter().filter(|e| t.selected.contains(&e.path)).map(|e| e.size).sum();
+            let taille = self.total(t.source().iter().filter(|e| t.selected.contains(&e.path)));
             ui.label(RichText::new(tr!("{n} sélectionné|{n} sélectionnés", n = sel.len())).size(15.0).strong());
-            ui.label(RichText::new(fsx::human_size(size)).color(p.muted));
+            ui.label(RichText::new(taille.unwrap_or_default()).color(p.muted));
             return;
         }
         let Some(e) = focus else {
@@ -1929,7 +1953,7 @@ impl App {
                     ui.separator();
                     let label = if ch.kind == git::Kind::Untracked { tr!("Mettre à la corbeille") } else { tr!("Restaurer") };
                     if ui.button(label).clicked() {
-                        acts.push(Action::GitRestoreAsk(ch.rel.clone(), ch.kind == git::Kind::Untracked));
+                        acts.push(Action::GitRestoreAsk(ch.rel.clone(), ch.kind.nouveau()));
                         ui.close();
                     }
                 });
@@ -2073,9 +2097,9 @@ impl App {
                             let c = repo.changes.iter().find(|c| &c.rel == rel);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(c) = c {
-                                    let untracked = c.kind == git::Kind::Untracked;
+                                    let jete = c.kind.nouveau();
                                     if ui.button(tr!("Restaurer")).on_hover_text(tr!("Annuler les changements de ce fichier")).clicked() {
-                                        acts.push(Action::GitRestoreAsk(rel.clone(), untracked));
+                                        acts.push(Action::GitRestoreAsk(rel.clone(), jete));
                                     }
                                     if ui.button(tr!("Ouvrir")).clicked() {
                                         acts.push(Action::Open(repo.root.join(rel.replace('/', "\\"))));
@@ -2287,7 +2311,6 @@ impl App {
 
     fn draw_confirm(&mut self, ui: &mut Ui) {
         let Some(c) = &self.confirm else { return };
-        let p = self.pal;
         let (title, body, yes) = match c {
             Confirm::Delete(paths) => (
                 tr!("Supprimer définitivement ?"),
@@ -2299,9 +2322,9 @@ impl App {
                 tr!("{n} fichier ({taille}). Une copie de chacun est gardée.|{n} fichiers ({taille}). Une copie de chacun est gardée.", n = n, taille = fsx::human_size(*octets)),
                 tr!("Mettre à la Corbeille"),
             ),
-            Confirm::Restore { rel, untracked } => (
+            Confirm::Restore { rel, jete } => (
                 tr!("Annuler les changements ?"),
-                if *untracked {
+                if *jete {
                     tr!("« {rel} » ira à la corbeille.", rel = rel)
                 } else {
                     tr!("« {rel} » : retour au dernier commit, modifications perdues.", rel = rel)
@@ -2326,31 +2349,78 @@ impl App {
                 )
             }
         };
-        let mut answer = None;
-        let ctx = ui.ctx().clone();
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(&ctx, |ui| {
-                ui.set_max_width(380.0);
-                ui.label(body);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new(yes).color(self.sur_rouge()).strong()).fill(p.del)).clicked() {
-                        answer = Some(true);
+        match self.question(ui, "confirmer", title, true, &[yes, tr!("Annuler")], |ui| {
+            ui.label(body);
+        }) {
+            Some(0) => self.confirm_yes(),
+            Some(_) => self.confirm = None,
+            None => {}
+        }
+    }
+
+    /// Question au centre de la fenêtre. Le premier bouton est le principal (Entrée), le dernier
+    /// ne change rien (Échap). Renvoie le rang du bouton choisi.
+    fn question(&self, ui: &mut Ui, id: &str, titre: &str, rouge: bool, boutons: &[&str], corps: impl FnOnce(&mut Ui)) -> Option<usize> {
+        use egui::{Event, Key, Modifiers};
+        let (p, ctx, id) = (self.pal, ui.ctx().clone(), egui::Id::new(id));
+        // Nouvelle : ce qui avait le clavier (recherche, renommage…) le rend.
+        let image = ctx.cumulative_pass_nr();
+        let nouvelle = ctx.data_mut(|d| d.get_temp::<u64>(id).is_none_or(|v| {
+            let trou = v + 1 < image;
+            d.insert_temp(id, image);
+            trou
+        }));
+        ctx.data_mut(|d| d.insert_temp(id, image));
+        let focus = ctx.memory(|m| m.focused());
+        if let Some(f) = focus.filter(|_| nouvelle) {
+            ctx.memory_mut(|m| m.surrender_focus(f));
+        }
+        let mut choix = ctx.input_mut(|i| {
+            // (Entrée tenue depuis avant la question : ne répond pas à sa place)
+            let franche = i.events.iter().any(|e| matches!(e, Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
+            if i.consume_key(Modifiers::NONE, Key::Escape) {
+                Some(boutons.len() - 1)
+            } else {
+                // (un bouton choisi avec Tab répond lui-même)
+                (!nouvelle && focus.is_none() && i.consume_key(Modifiers::NONE, Key::Enter) && franche).then_some(0)
+            }
+        });
+        egui::Window::new(titre).id(id.with("fenetre")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+            ui.set_max_width(380.0);
+            corps(ui);
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let (fond, texte) = if rouge { (p.del, self.sur_rouge()) } else { (p.accent, p.on_accent) };
+                for (i, b) in boutons.iter().enumerate() {
+                    let r = if i == 0 { ui.add(egui::Button::new(RichText::new(*b).color(texte).strong()).fill(fond)) } else { ui.button(*b) };
+                    if r.clicked() {
+                        choix = Some(i);
                     }
-                    if ui.button(tr!("Annuler")).clicked() {
-                        answer = Some(false);
-                    }
-                });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    answer = Some(false);
                 }
             });
-        match answer {
-            Some(true) => self.confirm_yes(),
-            Some(false) => self.confirm = None,
+        });
+        choix
+    }
+
+    /// Fermeture demandée pendant une opération.
+    fn draw_fermeture(&mut self, ui: &mut Ui) {
+        if self.fermeture != crate::app::Fermeture::Question {
+            return;
+        }
+        let titre = match &self.progress {
+            Some((label, _)) => tr!("{label} en cours", label = label),
+            None => tr!("Travail en cours").to_string(),
+        };
+        let nom = self.progress.as_ref().map(|p| p.1.nom.clone()).unwrap_or_default();
+        match self.question(ui, "fermeture", &titre, false, &[tr!("Finir puis fermer"), tr!("Arrêter"), tr!("Rester")], |ui| {
+            ui.add(egui::Label::new(RichText::new(nom).color(self.pal.muted)).truncate());
+        }) {
+            Some(0) => self.fermeture = crate::app::Fermeture::Attend,
+            Some(1) => {
+                self.ops.arreter();
+                self.fermeture = crate::app::Fermeture::Arret;
+            }
+            Some(_) => self.fermeture = crate::app::Fermeture::Non,
             None => {}
         }
     }
@@ -2358,42 +2428,32 @@ impl App {
     /// Opération arrêtée par un fichier utilisé ailleurs : par qui, et « Réessayer ».
     fn draw_blocage(&mut self, ui: &mut Ui) {
         let Some(b) = self.blocage.as_ref().filter(|_| self.confirm.is_none()) else { return };
-        let p = self.pal;
         let nom = b.fichiers[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let titre = if b.fichiers.len() == 1 { tr!("Fichier utilisé") } else { tr!("Fichiers utilisés") };
         let quoi = if b.fichiers.len() == 1 { tr!("« {nom} »", nom = nom) } else { tr!("« {nom} » et {n} autre|« {nom} » et {n} autres", nom = nom, n = b.fichiers.len() - 1) };
-        let mut reponse = None;
-        egui::Window::new(titre).id(egui::Id::new("blocage")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ui.ctx(), |ui| {
-            ui.set_max_width(380.0);
+        let programmes = b.programmes.clone();
+        match self.question(ui, "blocage", titre, false, &[tr!("Réessayer"), tr!("Laisser")], |ui| {
             ui.label(RichText::new(quoi).strong());
             ui.add_space(6.0);
-            if b.programmes.is_empty() {
+            if programmes.is_empty() {
                 ui.label(tr!("Programme inconnu"));
             } else {
                 ui.label(tr!("Utilisé par :"));
-                for nom in b.programmes.iter().take(6) {
+                for nom in programmes.iter().take(6) {
                     ui.label(format!("•  {nom}"));
                 }
-                if b.programmes.len() > 6 {
+                if programmes.len() > 6 {
                     ui.label("…");
                 }
             }
-            ui.add_space(6.0);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new(tr!("Réessayer")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
-                    reponse = Some(true);
+        }) {
+            Some(0) => {
+                if let Some(b) = self.blocage.take() {
+                    self.ops.submit(b.reprise);
                 }
-                if ui.button(tr!("Laisser")).clicked() {
-                    reponse = Some(false);
-                }
-            });
-        });
-        if let Some(oui) = reponse {
-            let b = self.blocage.take();
-            if let (true, Some(b)) = (oui, b) {
-                self.ops.submit(b.reprise);
             }
+            Some(_) => self.laisser_blocage(),
+            None => {}
         }
     }
 

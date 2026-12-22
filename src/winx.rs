@@ -17,6 +17,11 @@ mod imp {
     use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
     use windows_sys::Win32::UI::Shell::*;
 
+    thread_local! {
+        /// Presse-papiers des tests : le vrai n'est ni lu ni changé.
+        static FAUX: std::cell::RefCell<Option<(Vec<PathBuf>, bool)>> = const { std::cell::RefCell::new(None) };
+    }
+
     unsafe fn put(fmt: u32, bytes: &[u8]) {
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
@@ -35,6 +40,10 @@ mod imp {
     /// Met des fichiers dans le presse-papiers comme l'Explorateur (CF_HDROP),
     /// plus leur chemin en texte.
     pub fn set_files(paths: &[PathBuf], cut: bool) -> bool {
+        if cfg!(test) {
+            FAUX.set(Some((paths.to_vec(), cut)));
+            return true;
+        }
         unsafe {
             if OpenClipboard(null_mut()) == 0 {
                 return false;
@@ -72,8 +81,23 @@ mod imp {
         }
     }
 
+    pub fn vider() {
+        if cfg!(test) {
+            return FAUX.set(None);
+        }
+        unsafe {
+            if OpenClipboard(null_mut()) != 0 {
+                EmptyClipboard();
+                CloseClipboard();
+            }
+        }
+    }
+
     /// Lit les fichiers du presse-papiers (copiés ici ou dans l'Explorateur).
     pub fn get_files() -> Option<(Vec<PathBuf>, bool)> {
+        if cfg!(test) {
+            return FAUX.with_borrow(|f| f.clone());
+        }
         unsafe {
             if OpenClipboard(null_mut()) == 0 {
                 return None;
@@ -637,6 +661,15 @@ pub struct BarreTaches {
 }
 
 impl BarreTaches {
+    /// Bouton rouge : l'opération a échoué, fenêtre réduite.
+    pub fn erreur(hwnd: isize) {
+        let mut b = BarreTaches::default();
+        b.avancer(hwnd, 100, 100);
+        if let Some(l) = &b.liste {
+            let _ = unsafe { l.SetProgressState(windows::Win32::Foundation::HWND(hwnd as *mut _), windows::Win32::UI::Shell::TBPF_ERROR) };
+        }
+    }
+
     pub fn avancer(&mut self, hwnd: isize, fait: usize, total: usize) {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
         use windows::Win32::UI::Shell::{TBPF_INDETERMINATE, TBPF_NORMAL, TaskbarList};
@@ -659,6 +692,13 @@ impl BarreTaches {
                 }
             }
         }
+    }
+
+    /// Bouton remis à neuf (après `erreur`).
+    pub fn effacer(hwnd: isize) {
+        let mut b = BarreTaches::default();
+        b.avancer(hwnd, 100, 100);
+        b.finir(hwnd);
     }
 
     pub fn finir(&mut self, hwnd: isize) {

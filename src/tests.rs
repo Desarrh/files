@@ -396,7 +396,7 @@ fn glisser_objet_de_donnees_du_shell() {
 }
 
 /// git dans un dossier de test (identité locale à la commande, rien dans la config de l'utilisateur).
-fn git_t(dir: &std::path::Path, args: &[&str]) -> String {
+pub fn git_t(dir: &std::path::Path, args: &[&str]) -> String {
     use std::os::windows::process::CommandExt;
     let o = std::process::Command::new("git")
         .arg("-C")
@@ -1768,7 +1768,15 @@ fn depot_deplacer_ou_copier() {
 fn anglais_complet() {
     let en = include_str!("../lang/en.txt");
     socle::i18n::check(en).unwrap_or_else(|e| panic!("{e:#?}"));
-    let manque = socle::i18n::missing(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), en);
+    // (le socle s'arrête au premier `#[cfg(test)]` d'un fichier : copie où seuls les modules de
+    // tests le gardent, sinon la fin de `ui.rs` ou de `app.rs` ne serait pas vérifiée)
+    let d = tmpdir("anglais");
+    for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten().filter(|f| !f.file_name().to_string_lossy().starts_with("tests")) {
+        let s = std::fs::read_to_string(f.path()).unwrap().replace("\r\n", "\n");
+        std::fs::write(d.join(f.file_name()), s.replace("#[cfg(test)]\nmod ", "@@").replace("#[cfg(test)]", "").replace("@@", "#[cfg(test)]\nmod ")).unwrap();
+    }
+    let manque = socle::i18n::missing(&d, en);
+    let _ = std::fs::remove_dir_all(d);
     assert!(manque.is_empty(), "textes sans anglais : {manque:#?}");
 }
 
@@ -1997,7 +2005,7 @@ fn date_des_dossiers_recursive() {
 }
 
 /// Fait tourner l'appli complète sans fenêtre (règle n° 0) jusqu'à `fini`, au plus 10 s.
-fn tourner(ctx: &egui::Context, app: &mut crate::app::App, fini: impl Fn(&crate::app::App) -> bool) {
+pub fn tourner(ctx: &egui::Context, app: &mut crate::app::App, fini: impl Fn(&crate::app::App) -> bool) {
     let t0 = std::time::Instant::now();
     loop {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
@@ -4386,7 +4394,7 @@ fn capture_vague3() {
         }
         if voulu.is_empty() || voulu == "fichier-utilise" {
             capture_png(&nom("fichier-utilise"), Settings { tabs: vec![d.clone()], ..base_s() }, 1280, 800, |app, n| if n == 3 {
-                app.blocage = Some(Box::new(crate::bloque::Blocage { fichiers: vec![d.join("Budget 2026.xlsx")], programmes: vec!["Microsoft Excel".into()], reprise: crate::ops::Op::Trash(vec![]) }));
+                app.blocage = Some(Box::new(crate::bloque::Blocage { fichiers: vec![d.join("Budget 2026.xlsx")], programmes: vec!["Microsoft Excel".into()], reprise: crate::ops::Op::Trash(vec![]), annuler: None }));
             }, |app| !app.tab().loading);
         }
         if voulu.is_empty() || voulu == "dev-remarques" {

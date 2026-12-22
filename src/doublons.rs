@@ -764,12 +764,9 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
-    /// Vraie Corbeille, avec deux fichiers du test seulement ; celui qui y part en est retiré à la
-    /// fin, lui seul. `cargo test doublons_vraie_corbeille -- --ignored`
     #[test]
-    #[ignore]
-    fn doublons_vraie_corbeille() {
-        let d = dossier("vraie");
+    fn doublons_vers_la_corbeille() {
+        let d = dossier("corbeille");
         for n in ["garde.txt", "jete.txt"] {
             ecrire(&d.join(n), b"fichier d'essai de Files");
         }
@@ -778,11 +775,10 @@ mod tests {
         let lots = [g[0].lot().unwrap()];
         let jete = lots[0].retirer[0].0.clone();
         corbeille_possible(&lots).unwrap();
-        let b = supprimer(&lots, &AtomicBool::new(false), &|_, _, _| {}, &|v| trash::delete_all(v).map_err(|e| e.to_string()));
+        let b = supprimer(&lots, &AtomicBool::new(false), &|_, _, _| {}, &crate::corbeille::jeter);
         assert_eq!((b.jetes.clone(), b.gardes, b.erreurs), (vec![jete.clone()], 0, vec![]));
-        let a_moi: Vec<_> = trash::os_limited::list().unwrap().into_iter().filter(|i| i.original_parent.join(&i.name) == jete).collect();
-        assert_eq!(a_moi.len(), 1, "bien dans la Corbeille, pas effacé");
-        trash::os_limited::purge_all(a_moi).unwrap();
+        crate::corbeille::restaurer(std::slice::from_ref(&jete), std::time::SystemTime::now()).unwrap();
+        assert!(jete.exists(), "bien dans la Corbeille, pas effacé");
         std::fs::remove_dir_all(d).unwrap();
     }
 
