@@ -7,6 +7,8 @@ pub const MIN_H: f32 = 480.0;
 
 mod api;
 mod app;
+#[cfg(test)]
+mod bancs;
 mod bloque;
 mod bursts;
 mod coffre;
