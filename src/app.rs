@@ -2,7 +2,7 @@
 use crate::filtre::{Element, Filtre};
 use crate::fsx::{self, Entry};
 use crate::git::{self, DiffLine};
-use crate::ops::{Op, OpEvent, Ops};
+use crate::ops::{Op, OpEvent, Ops, Sens, Transfert, Undo};
 use socle::theme::{self, Palette};
 use crate::thumbs::Thumbs;
 use crate::winx;
@@ -61,6 +61,9 @@ pub struct Settings {
     pub asc: bool,
     /// Tri choisi pour chaque dossier (chemin en minuscules).
     pub sorts: HashMap<String, (Sort, bool)>,
+    /// Dossiers affichés autrement que d'habitude (`grid`) : grille ou non.
+    pub vues: HashMap<String, bool>,
+    pub vue_par_dossier: bool,
     pub window: Option<(f32, f32)>,
     /// Taille des vignettes de la grille (1 = normale), réglée par Ctrl+molette.
     pub vignettes: f32,
@@ -119,6 +122,8 @@ impl Default for Settings {
             sort: Sort::Name,
             asc: true,
             sorts: HashMap::new(),
+            vues: HashMap::new(),
+            vue_par_dossier: true,
             window: None,
             vignettes: 1.0,
             onglets: true,
@@ -179,7 +184,7 @@ pub fn ctx_commun(ctx: &egui::Context) -> egui::Context {
     CTX_COMMUN.get().unwrap_or(ctx).clone()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Act {
     Created,
     Modified,
@@ -218,19 +223,100 @@ pub struct Search {
     pub cancel: Arc<AtomicBool>,
 }
 
+/// Que faire des noms déjà pris ?
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Conflit {
+    Deux,
+    Remplacer,
+    Ignorer,
+}
+
+/// Vitesse d'une copie, mesurée sur ses dernières secondes.
+#[derive(Default)]
+pub struct Debit {
+    pub(crate) points: VecDeque<(Instant, u64)>,
+    pub(crate) depuis: Option<Instant>,
+}
+
+impl Debit {
+    fn noter(&mut self, a: &crate::copie::Avance) {
+        let t = Instant::now();
+        self.depuis.get_or_insert(t);
+        if self.points.back().is_none_or(|p| t - p.0 > Duration::from_millis(200)) {
+            self.points.push_back((t, a.octets));
+            while self.points.len() > 25 {
+                self.points.pop_front();
+            }
+        }
+    }
+
+    /// « 240 Mo/s · 2 min » ; rien pour une copie qui ne dure pas.
+    pub fn texte(&self, a: &crate::copie::Avance) -> Option<String> {
+        let (t0, o0) = *self.points.front()?;
+        if a.octets_total == 0 || self.depuis?.elapsed() < Duration::from_secs(2) {
+            return None;
+        }
+        let vitesse = a.octets.saturating_sub(o0) as f64 / t0.elapsed().as_secs_f64().max(0.1);
+        if vitesse < 1.0 {
+            return None;
+        }
+        let reste = a.octets_total.saturating_sub(a.octets) as f64 / vitesse;
+        Some(format!("{}/s · {}", fsx::human_size(vitesse as u64), fsx::human_duree((reste.round() as u64).max(1))))
+    }
+}
+
+/// Valeur qui compte ses modifications : un calcul gardé vaut tant que `version` n'a pas bougé.
+#[derive(Default)]
+pub struct Suivie<T> {
+    v: T,
+    pub version: u64,
+}
+
+impl<T> std::ops::Deref for Suivie<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.v
+    }
+}
+
+impl<T> std::ops::DerefMut for Suivie<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.version += 1;
+        &mut self.v
+    }
+}
+
+/// Taille totale d'une suite d'éléments.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Total {
+    pub octets: u64,
+    /// Éléments de taille connue.
+    pub connus: usize,
+    /// Dossiers pas encore calculés.
+    pub inconnus: usize,
+}
+
+/// Ce que l'écran répète à chaque image, gardé tant que ni la liste, ni la sélection, ni les
+/// tailles ne changent (100 000 fichiers : des millisecondes par image, sinon).
+#[derive(Default)]
+struct Garde {
+    entete: Option<([u64; 3], usize, Total)>,
+    choix: Option<([u64; 4], std::rc::Rc<Vec<PathBuf>>, Total)>,
+}
+
 pub struct Tab {
     pub id: u64,
     pub path: PathBuf,
     pub back: Vec<PathBuf>,
     pub fwd: Vec<PathBuf>,
-    pub entries: Vec<Entry>,
-    pub view: Vec<usize>,
+    pub entries: Suivie<Vec<Entry>>,
+    pub view: Suivie<Vec<usize>>,
     pub view_dirty: bool,
     pub generation: u64,
     pub loading: bool,
     pub load_ms: f32,
     pub error: Option<String>,
-    pub selected: HashSet<PathBuf>,
+    pub selected: Suivie<HashSet<PathBuf>>,
     pub cursor: Option<PathBuf>,
     pub anchor: Option<PathBuf>,
     pub filter: String,
@@ -251,12 +337,66 @@ pub struct Tab {
     pub scroll_center: bool,
     pub scroll_offset: f32,
     pub view_h: f32,
+    garde: std::cell::RefCell<Garde>,
+    /// Trop de changements d'un coup (ou arrivés pendant la lecture) : le dossier est relu.
+    a_relire: bool,
+    lu_a: Instant,
 }
 
 pub struct Rename {
     pub path: PathBuf,
     pub text: String,
     pub fresh: bool,
+}
+
+impl Total {
+    pub fn de<'a>(elements: impl Iterator<Item = &'a Entry>, tailles: &crate::sizes::Sizes) -> Total {
+        let mut t = Total::default();
+        for e in elements {
+            match if e.is_dir { tailles.map.get(&e.path).copied() } else { Some(e.size) } {
+                Some(n) => (t.octets, t.connus) = (t.octets + n, t.connus + 1),
+                None => t.inconnus += 1,
+            }
+        }
+        t
+    }
+
+    /// « … » : des dossiers sont encore en calcul. Sans la taille des dossiers (réglage), celle des
+    /// fichiers seuls ; rien à dire s'il n'y en a pas.
+    pub fn texte(&self, dossiers: bool) -> Option<String> {
+        match (self.inconnus, dossiers) {
+            (0, _) | (_, false) => (self.connus > 0).then(|| fsx::human_size(self.octets)),
+            _ if self.octets == 0 => Some("…".into()),
+            _ => Some(format!("{}…", fsx::human_size(self.octets))),
+        }
+    }
+}
+
+/// Ordre d'affichage (hors recherche floue, triée par pertinence).
+struct Ordre<'a> {
+    sort: Sort,
+    asc: bool,
+    tailles: &'a HashMap<PathBuf, u64>,
+    dates: &'a crate::dates::Dates,
+}
+
+impl Ordre<'_> {
+    fn comparer(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        // Tri par date : dossiers et fichiers mélangés, comme Téléchargements sous Windows.
+        let dossiers = if self.sort == Sort::Modified { std::cmp::Ordering::Equal } else { b.is_dir.cmp(&a.is_dir) };
+        dossiers.then_with(|| {
+            let o = match self.sort {
+                Sort::Name => natural_cmp(&a.lower, &b.lower),
+                Sort::Modified => date_of(self.dates, a).cmp(&date_of(self.dates, b)).then_with(|| natural_cmp(&b.lower, &a.lower)),
+                Sort::Kind => a.ext.cmp(&b.ext).then_with(|| natural_cmp(&a.lower, &b.lower)),
+                Sort::Size => {
+                    let taille = |e: &Entry| if e.is_dir { self.tailles.get(&e.path).copied().unwrap_or(0) } else { e.size };
+                    taille(a).cmp(&taille(b))
+                }
+            };
+            if self.asc { o } else { o.reverse() }
+        })
+    }
 }
 
 impl Tab {
@@ -266,14 +406,14 @@ impl Tab {
             path,
             back: vec![],
             fwd: vec![],
-            entries: vec![],
-            view: vec![],
+            entries: Default::default(),
+            view: Default::default(),
             view_dirty: true,
             generation: 0,
             loading: false,
             load_ms: 0.0,
             error: None,
-            selected: HashSet::new(),
+            selected: Default::default(),
             cursor: None,
             anchor: None,
             filter: String::new(),
@@ -290,6 +430,9 @@ impl Tab {
             scroll_center: false,
             scroll_offset: 0.0,
             view_h: 400.0,
+            garde: Default::default(),
+            a_relire: false,
+            lu_a: Instant::now(),
         }
     }
 
@@ -357,13 +500,37 @@ impl Tab {
 
     /// Chemins sélectionnés, dans l'ordre d'affichage.
     pub fn selection(&self) -> Vec<PathBuf> {
+        self.choisis().map(|e| e.path.clone()).collect()
+    }
+
+    fn choisis(&self) -> impl Iterator<Item = &Entry> {
         let src = self.source();
-        self.view
-            .iter()
-            .filter_map(|&i| src.get(i))
-            .filter(|e| self.selected.contains(&e.path))
-            .map(|e| e.path.clone())
-            .collect()
+        let vue: &[usize] = if self.selected.is_empty() { &[] } else { &self.view };
+        vue.iter().filter_map(|&i| src.get(i)).filter(|e| self.selected.contains(&e.path))
+    }
+
+    /// La sélection et sa taille ; recalculées seulement quand quelque chose a changé.
+    pub fn choix(&self, tailles: &crate::sizes::Sizes) -> (std::rc::Rc<Vec<PathBuf>>, Total) {
+        let cle = [self.entries.version, self.view.version, tailles.version, self.selected.version];
+        let mut g = self.garde.borrow_mut();
+        if g.choix.as_ref().is_none_or(|c| c.0 != cle) {
+            g.choix = Some((cle, std::rc::Rc::new(self.selection()), Total::de(self.choisis(), tailles)));
+        }
+        let c = g.choix.as_ref().unwrap();
+        (c.1.clone(), c.2)
+    }
+
+    /// Éléments du dossier affiché, sans le contenu des dossiers dépliés : nombre et taille.
+    pub fn entete(&self, tailles: &crate::sizes::Sizes) -> (usize, Total) {
+        let cle = [self.entries.version, self.view.version, tailles.version];
+        let mut g = self.garde.borrow_mut();
+        if g.entete.as_ref().is_none_or(|c| c.0 != cle) {
+            let src = self.source();
+            let vus = || self.view.iter().filter_map(|&i| src.get(i)).filter(|e| e.niveau == 0);
+            g.entete = Some((cle, vus().count(), Total::de(vus(), tailles)));
+        }
+        let c = g.entete.as_ref().unwrap();
+        (c.1, c.2)
     }
 }
 
@@ -507,6 +674,8 @@ pub enum Action {
     /// Corbeille pour des chemins précis (carte de l'espace).
     TrashPaths(Vec<PathBuf>),
     SelectAll,
+    InvertSel,
+    Ejecter(PathBuf),
     GitSelect(String),
     /// (fichier, ira à la Corbeille ?)
     GitRestoreAsk(String, bool),
@@ -520,6 +689,7 @@ pub enum Action {
     GitRefresh,
     StartSearch,
     Undo,
+    Redo,
     Zip(Vec<PathBuf>),
     Unzip(PathBuf),
     ToggleSplit,
@@ -543,12 +713,15 @@ pub struct Goto {
     pub query: String,
     pub sel: usize,
     pub fresh: bool,
-    /// Résultats de l'index global pour hits_q (recalculés seulement quand la saisie change).
-    pub hits: Vec<(PathBuf, bool, String)>,
-    pub hits_q: String,
-    /// Dossiers candidats pour `folders_q` (même principe).
-    pub folders: Vec<String>,
-    pub folders_q: Option<String>,
+    /// (chemin, dossier ?, nom affiché, vient de l'index ?) : vérifiés sur le disque par un fil.
+    pub resultats: Vec<(PathBuf, bool, String, bool)>,
+    /// Saisie demandée, et saisie à laquelle `resultats` répond.
+    pub demandee: Option<String>,
+    pub repondue: Option<String>,
+    /// Entrée tapée avant la réponse (avec Ctrl ?) : appliquée à son arrivée.
+    pub entree: Option<bool>,
+    pub tx: Sender<(String, Vec<(PathBuf, bool, String, bool)>)>,
+    pub rx: Receiver<(String, Vec<(PathBuf, bool, String, bool)>)>,
 }
 
 /// Renommage en lot.
@@ -598,7 +771,7 @@ pub struct App {
     git: Git2,
     watcher: Option<RecommendedWatcher>,
     watch_rx: Receiver<notify::Result<notify::Event>>,
-    watched: HashMap<PathBuf, RecursiveMode>,
+    pub(crate) watched: HashMap<PathBuf, RecursiveMode>,
     /// Événements utiles quand une surveillance récursive sert à un dossier déplié (`None` : tous).
     utiles: Arc<std::sync::RwLock<Option<Utiles>>>,
     /// Un arbre de travail a changé : à relire.
@@ -630,6 +803,11 @@ pub struct App {
     /// Fermeture demandée pendant une opération.
     pub fermeture: Fermeture,
     presence_at: Instant,
+    /// Changements du disque pas encore traités, chacun une seule fois.
+    evenements: VecDeque<(PathBuf, Act)>,
+    evenements_vus: HashSet<PathBuf>,
+    /// Surveillances refusées, et quand.
+    refusees: HashMap<PathBuf, Instant>,
     /// Numéro de la dernière recherche lancée.
     recherches: u64,
     /// Bouton de la barre des tâches laissé rouge (échec, fenêtre réduite) : à remettre au retour.
@@ -638,7 +816,7 @@ pub struct App {
     /// fois qu'ils sont partis.
     coupe: Option<(Vec<PathBuf>, u64)>,
     /// Opérations finies depuis le début (même compte que `Ops::submit`).
-    ops_finies: u64,
+    pub ops_finies: u64,
     pub actions: Vec<Action>,
     /// Début du fichier texte affiché en aperçu (chemin, date, texte), lu sur un thread.
     pub preview_cache: Option<(PathBuf, Option<SystemTime>, Option<Arc<str>>)>,
@@ -668,7 +846,13 @@ pub struct App {
     /// Menu clic droit natif de Windows à ouvrir (traité par la boucle principale, qui a la fenêtre).
     pub native_menu: Option<Vec<PathBuf>>,
     /// Pile d'annulation (Ctrl+Z).
-    pub undo: Vec<crate::ops::Undo>,
+    pub undo: Vec<Undo>,
+    /// Ctrl+Y : ce que Ctrl+Z vient de défaire.
+    pub refaire: Vec<Undo>,
+    /// Copies en attente d'une réponse (noms déjà pris), avec le rang de l'opération qui a demandé.
+    pub conflits: VecDeque<(Transfert, u64)>,
+    pub debit: Debit,
+    ejecte: Option<(PathBuf, Instant)>,
     pub sizes: crate::sizes::Sizes,
     sizes_for: Option<(u64, PathBuf, usize)>,
     pub dates: crate::dates::Dates,
@@ -763,6 +947,19 @@ pub const APP: &str = "Files";
 const ANCIEN: &str = "Explorateur";
 static NOM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
+/// Au-delà de tant de changements d'un coup (et d'un sur cinquante), le dossier est relu plutôt que
+/// suivi fichier par fichier.
+const RAFALE: usize = 200;
+
+/// Temps donné aux changements du disque à chaque image.
+const PART: Duration = Duration::from_millis(8);
+
+/// Après « Éjecter » : plus rien d'ouvert par Files sur ce disque, le temps que Windows le libère.
+const EJECTION: Duration = Duration::from_secs(10);
+
+/// Entre deux essais de surveillance d'un dossier qui la refuse (partage coupé).
+const RESSAI: Duration = Duration::from_secs(5);
+
 /// Entre deux vérifications que le dossier affiché existe toujours.
 const PRESENCE: Duration = Duration::from_secs(2);
 
@@ -843,11 +1040,16 @@ impl Settings {
     /// `%APPDATA%\Files\settings.json` (socle : écriture atomique).
     /// (en mode test : réglages de « FilesTest » ; le socle n'y cherche aucune mise à jour)
     pub fn load() -> Settings {
-        let mut s: Settings = socle::settings::load(app_name());
+        Self::lire().0
+    }
+
+    /// Les réglages, et ce qui n'a pas pu être lu (à dire).
+    pub fn lire() -> (Settings, Option<String>) {
+        let (mut s, lecture) = socle::settings::lire::<Settings>(app_name());
         if let Some(auto) = s.auto_update.take() {
             s.maj.auto = auto;
         }
-        s
+        (s, lecture.message())
     }
 }
 
@@ -953,6 +1155,10 @@ impl App {
             drag_out: None,
             native_menu: None,
             undo: Vec::new(),
+            refaire: Vec::new(),
+            conflits: Default::default(),
+            debit: Default::default(),
+            ejecte: None,
             sizes: crate::sizes::Sizes::new(&ctx),
             sizes_for: None,
             dates: crate::dates::Dates::new(&ctx),
@@ -1028,7 +1234,8 @@ impl App {
             load_rx,
             activity: VecDeque::new(),
             activity_paused: false,
-            bursts: Default::default(),
+            // (les essais donnent leur propre fichier : aucun ne doit relire les passes d'un autre)
+            bursts: crate::bursts::Bursts::nouveau((!cfg!(test)).then(|| socle::paths::cache_dir(app_name()).join("passes.json"))),
             burst_view: None,
             burst_diff: None,
             burst_dirty_at: None,
@@ -1046,6 +1253,9 @@ impl App {
             blocage: None,
             fermeture: Default::default(),
             presence_at: Instant::now(),
+            evenements: Default::default(),
+            evenements_vus: Default::default(),
+            refusees: Default::default(),
             recherches: 0,
             barre_rouge: false,
             coupe: None,
@@ -1185,21 +1395,49 @@ impl App {
         let Ok(serde_json::Value::Object(mut tout)) = serde_json::to_value(self.settings_for_save()) else { return };
         tout.extend(neufs.iter().cloned());
         let Ok(s) = serde_json::from_value::<Settings>(tout.into()) else { return };
+        if s.global_index != self.s.global_index {
+            self.index = depuis.index.clone();
+            self.recents_live = depuis.recents_live.clone();
+        }
+        self.is_default = depuis.is_default;
+        self.adopter(s);
+    }
+
+    /// Fichier de réglages modifié par autre chose que Files : repris tel quel.
+    pub fn relire_reglages(&mut self) {
+        let mut s = self.settings_for_save().clone();
+        if !socle::settings::relire(app_name(), &mut s) {
+            return;
+        }
+        let index = s.global_index != self.s.global_index;
+        self.adopter(s);
+        if index {
+            self.suivre_index();
+        }
+        self.reglages_touches = true; // (les autres fenêtres suivent)
+    }
+
+    /// Le réglage « Index des disques » a changé.
+    pub fn suivre_index(&mut self) {
+        self.index = self.s.global_index.then(|| crate::index::Index::start(&ctx_commun(&self.ctx)));
+        if self.s.global_index {
+            self.start_recents();
+        } else {
+            self.recents_live = None;
+        }
+    }
+
+    fn adopter(&mut self, s: Settings) {
         if s.apparence != self.hab.apparence {
             self.hab.apparence = s.apparence.clone();
             let mode = self.hab.mode_theme();
             self.hab.set_mode_theme(&self.ctx, mode); // (recalcule la palette)
             self.hab.modifie(); // (déjà enregistré : ne repart pas dans l'autre sens)
         }
-        if s.global_index != self.s.global_index {
-            self.index = depuis.index.clone();
-            self.recents_live = depuis.recents_live.clone();
-        }
         self.filter_ac.history = s.filter_history.clone();
         self.addr_ac.history = s.addr_history.clone();
         self.palette.recent = s.palette_recent.clone();
         self.maj.reglages = s.maj.clone();
-        self.is_default = depuis.is_default;
         self.s = s;
         for t in &mut self.tabs {
             t.view_dirty = true;
@@ -1318,7 +1556,7 @@ impl App {
 
     /// L'unique élément sélectionné, si c'est une image qui peut servir de fond.
     pub fn selected_image(&self) -> Option<PathBuf> {
-        let sel = self.tab().selection();
+        let sel = self.tab().choix(&self.sizes).0;
         match sel.as_slice() {
             // (aucun accès disque : appelé à chaque image quand Ctrl+K est ouvert)
             [p] if !crate::coffre::est_coffre(p) && socle::images::is_supported(p) && self.tab().source().iter().any(|e| &e.path == p && !e.is_dir) => Some(p.clone()),
@@ -1356,6 +1594,9 @@ impl App {
         let tx = self.load_tx.clone();
         let ctx = self.ctx.clone();
         if crate::recents::is_recents(&path) {
+            if let Some(i) = &self.index {
+                i.demander();
+            }
             // Onglet « Récents » : index global + surveillance en direct, relus sur le disque.
             let index = self.index.as_ref().map(|i| i.data.clone());
             let live = self.recents_live.as_ref().map(|l| l.map());
@@ -1468,7 +1709,7 @@ impl App {
         let (sort, asc) = self.sort_for(&self.tabs[ti].path);
         let dir_sizes = &self.sizes.map;
         let dates = &self.dates;
-        let liste = !self.s.grid && !self.s.space_map;
+        let liste = !self.grille() && !self.s.space_map;
         let tab = &mut self.tabs[ti];
         let arbre = liste && tab.filter.trim().is_empty() && tab.search.is_none() && !crate::recents::is_recents(&tab.path);
         if arbre != tab.arbre {
@@ -1502,29 +1743,16 @@ impl App {
             })
             .collect();
         let by_score = !needle.is_empty() && !searching;
-        // Tri par date : dossiers et fichiers mélangés, comme Téléchargements sous Windows.
-        let mixed = sort == Sort::Modified && !by_score;
+        let ordre = Ordre { sort, asc, tailles: dir_sizes, dates };
         scored.sort_by(|a, b| {
             let (ea, eb) = (&src[a.0], &src[b.0]);
-            let dirs_first = if mixed { std::cmp::Ordering::Equal } else { eb.is_dir.cmp(&ea.is_dir) };
-            dirs_first.then_with(|| {
-                if by_score {
-                    return b.1.cmp(&a.1).then_with(|| natural_cmp(&ea.lower, &eb.lower));
-                }
-                let o = match sort {
-                    Sort::Name => natural_cmp(&ea.lower, &eb.lower),
-                    Sort::Modified => date_of(dates, ea).cmp(&date_of(dates, eb)).then_with(|| natural_cmp(&eb.lower, &ea.lower)),
-                    Sort::Kind => ea.ext.cmp(&eb.ext).then_with(|| natural_cmp(&ea.lower, &eb.lower)),
-                    Sort::Size => {
-                        let sz = |e: &Entry| if e.is_dir { dir_sizes.get(&e.path).copied().unwrap_or(0) } else { e.size };
-                        sz(ea).cmp(&sz(eb))
-                    }
-                };
-                if asc { o } else { o.reverse() }
-            })
+            if by_score {
+                return eb.is_dir.cmp(&ea.is_dir).then_with(|| b.1.cmp(&a.1)).then_with(|| natural_cmp(&ea.lower, &eb.lower));
+            }
+            ordre.comparer(ea, eb)
         });
         if !arbre || tab.deplies.is_empty() {
-            tab.view = scored.into_iter().map(|(i, _)| i).collect();
+            *tab.view = scored.into_iter().map(|(i, _)| i).collect();
             return;
         }
         // Arborescence : chaque dossier déplié suivi de son contenu, trié de la même façon.
@@ -1544,7 +1772,34 @@ impl App {
                 pile.extend(v.iter().rev());
             }
         }
-        tab.view = vue;
+        *tab.view = vue;
+    }
+
+    /// Grille ou liste, pour le dossier affiché : celle choisie pour lui, sinon la vue habituelle.
+    pub fn grille(&self) -> bool {
+        let choisie = if self.s.vue_par_dossier { self.s.vues.get(&sort_key(&self.tab().path)).copied() } else { None };
+        choisie.unwrap_or(self.s.grid)
+    }
+
+    /// Vue choisie : retenue pour ce dossier (ou partout, selon le réglage).
+    pub fn choisir_vue(&mut self, grille: bool) {
+        self.s.space_map = false;
+        if !self.s.vue_par_dossier {
+            self.s.grid = grille;
+            return;
+        }
+        let clef = sort_key(&self.tab().path);
+        if grille == self.s.grid {
+            self.s.vues.remove(&clef);
+        } else {
+            self.s.vues.insert(clef, grille);
+        }
+    }
+
+    /// La vue du dossier affiché devient celle de tous.
+    pub fn vue_partout(&mut self) {
+        self.s.grid = self.grille();
+        self.s.vues.clear();
     }
 
     /// Tri du dossier : celui choisi pour lui, sinon date décroissante pour Téléchargements
@@ -1579,7 +1834,7 @@ impl App {
         let t = self.tab_mut();
         // chemin reçu dans une autre casse (Shell, ligne de commande) : celui de la liste
         let p = t.entries.iter().find(|e| same_path(&e.path, &p)).map_or(p, |e| e.path.clone());
-        t.selected = [p.clone()].into_iter().collect();
+        *t.selected = [p.clone()].into_iter().collect();
         t.cursor = Some(p.clone());
         t.anchor = Some(p.clone());
         t.revealed = Some((p.clone(), Instant::now()));
@@ -1591,15 +1846,28 @@ impl App {
     }
 
     /// Met à jour un chemin dans les onglets concernés (événement live ou opération locale).
-    fn apply_path(&mut self, p: &Path, mark: Option<Act>) -> Option<Act> {
+    pub(crate) fn apply_path(&mut self, p: &Path, mark: Option<Act>) -> Option<Act> {
+        let concernes: Vec<usize> = (0..self.tabs.len()).filter(|&i| p.parent().is_some_and(|d| self.tabs[i].montre(d))).collect();
+        if concernes.is_empty() {
+            return None;
+        }
         let exists = Entry::stat(p);
+        let nom = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let cache = self.s.show_hidden;
         let mut result = None;
-        for tab in &mut self.tabs {
-            if !p.parent().is_some_and(|d| tab.montre(d)) {
-                continue;
-            }
+        for ti in concernes {
+            let (sort, asc) = self.sort_for(&self.tabs[ti].path);
+            let ordre = Ordre { sort, asc, tailles: &self.sizes.map, dates: &self.dates };
+            let tab = &mut self.tabs[ti];
             let niveau = tab.niveau(p);
-            let pos = tab.entries.iter().position(|e| e.path == p);
+            let pos = tab.entries.iter().position(|e| e.name == nom && e.path == p);
+            // Liste simple déjà triée : l'élément est mis à sa place, sans retrier les autres.
+            let sur_place = !tab.view_dirty && tab.deplies.is_empty() && tab.search.is_none() && tab.filter.trim().is_empty();
+            if let (Some(i), true) = (pos, sur_place) {
+                if let Some(k) = tab.view.iter().position(|&x| x == i) {
+                    tab.view.remove(k);
+                }
+            }
             let kind = match (pos, &exists) {
                 (Some(i), Some(e)) => {
                     tab.entries[i] = Entry { niveau, ..e.clone() };
@@ -1610,14 +1878,25 @@ impl App {
                     Act::Created
                 }
                 (Some(i), None) => {
-                    tab.entries.remove(i);
+                    // (le dernier prend sa place)
+                    let dernier = tab.entries.len() - 1;
+                    tab.entries.swap_remove(i);
+                    if let (Some(k), true) = (tab.view.iter().position(|&x| x == dernier), sur_place && i != dernier) {
+                        tab.view[k] = i;
+                    }
                     tab.replier(p);
                     tab.selected.remove(p);
                     Act::Removed
                 }
                 (None, None) => continue,
             };
-            tab.view_dirty = true;
+            if !sur_place {
+                tab.view_dirty = true;
+            } else if exists.as_ref().is_some_and(|e| cache || !e.hidden) {
+                let i = pos.unwrap_or(tab.entries.len() - 1);
+                let k = tab.view.partition_point(|&j| ordre.comparer(&tab.entries[j], &tab.entries[i]).is_le());
+                tab.view.insert(k, i);
+            }
             if let Some(m) = mark {
                 let k = if m == Act::Created || kind == Act::Created { Act::Created } else { kind };
                 tab.marks.insert(p.to_path_buf(), Mark { at: Instant::now(), kind: k });
@@ -1634,7 +1913,9 @@ impl App {
         // surveillance d'un partage muet bloquerait la fenêtre).
         let watched = &self.watched;
         let pret = |t: &Tab| t.error.is_none() && (!t.loading || watched.contains_key(&t.path) || fsx::disque_local(&t.path));
-        for t in self.tabs.iter().filter(|t| !crate::recents::is_recents(&t.path) && pret(t)) {
+        let ejecte = self.ejecte.as_ref().filter(|e| e.1.elapsed() < EJECTION).map(|e| &e.0);
+        let part = |p: &Path| ejecte.is_some_and(|d| p.starts_with(d));
+        for t in self.tabs.iter().filter(|t| !crate::recents::is_recents(&t.path) && pret(t) && !part(&t.path)) {
             // Dossiers dépliés : une seule surveillance, récursive. Une par dossier empêcherait de
             // renommer celui qui les contient (Windows refuse tant qu'un descendant est ouvert).
             let m = want.entry(t.path.clone()).or_insert(RecursiveMode::NonRecursive);
@@ -1643,7 +1924,7 @@ impl App {
             }
         }
         if self.s.dev {
-            if let Some(r) = &self.repo {
+            if let Some(r) = self.repo.as_ref().filter(|r| !part(&r.root)) {
                 want.insert(r.root.clone(), RecursiveMode::Recursive);
                 for a in r.autres_arbres() {
                     want.insert(a.clone(), RecursiveMode::Recursive);
@@ -1669,8 +1950,16 @@ impl App {
         }
         let mut ok = HashMap::new();
         for (p, m) in want {
-            if self.watched.get(&p) == Some(&m) || w.watch(&p, m).is_ok() {
+            if self.watched.get(&p) == Some(&m) {
                 ok.insert(p, m);
+            } else if self.refusees.get(&p).is_none_or(|t| t.elapsed() > RESSAI) {
+                // (sur le fil de l'affichage : pas à chaque image)
+                if w.watch(&p, m).is_ok() {
+                    self.refusees.remove(&p);
+                    ok.insert(p, m);
+                } else {
+                    self.refusees.insert(p, Instant::now());
+                }
             }
         }
         self.watched = ok;
@@ -1678,7 +1967,6 @@ impl App {
 
     fn process_watch(&mut self) {
         let mut evs: Vec<(PathBuf, Act)> = Vec::new();
-        let mut seen: HashMap<PathBuf, usize> = HashMap::new();
         while let Ok(res) = self.watch_rx.try_recv() {
             let Ok(ev) = res else { continue };
             let kind = match ev.kind {
@@ -1688,27 +1976,30 @@ impl App {
                 _ => Act::Modified,
             };
             for p in ev.paths {
-                match seen.get(&p) {
-                    Some(_) => {}
-                    None => {
-                        seen.insert(p.clone(), evs.len());
-                        evs.push((p, kind));
-                    }
+                if self.evenements_vus.insert(p.clone()) {
+                    evs.push((p, kind));
                 }
             }
         }
-        if evs.is_empty() {
+        self.reperer_rafales(&evs);
+        let suppression = evs.iter().any(|e| e.1 == Act::Removed);
+        self.evenements.extend(evs);
+        if self.evenements.is_empty() {
             return;
         }
+        // Une part à chaque image : des milliers de changements d'un coup ne figent pas la fenêtre.
+        let debut = Instant::now();
         let tab_dirs: HashSet<PathBuf> = self.tabs.iter().flat_map(|t| t.deplies.iter().chain([&t.path])).cloned().collect();
         let root = self.repo.as_ref().map(|r| r.root.clone());
         let gi = self.repo.as_ref().and_then(|r| r.ignore.clone());
         let sel_abs = self.repo.as_ref().and_then(|r| r.selected.as_ref().map(|s| r.root.join(s)));
         let arbres: Vec<PathBuf> = self.repo.iter().flat_map(|r| r.arbres.iter().flatten()).map(|a| a.path.clone()).filter(|a| Some(a) != root.as_ref()).collect();
-        if evs.iter().any(|e| e.1 == Act::Removed) {
+        if suppression {
             self.ctx.request_repaint_after(PRESENCE); // (et si c'était tout le dossier ?)
         }
-        for (p, first) in evs {
+        while debut.elapsed() < PART {
+            let Some((p, first)) = self.evenements.pop_front() else { break };
+            self.evenements_vus.remove(&p);
             let in_tab = p.parent().map(|d| tab_dirs.contains(d)).unwrap_or(false);
             let comps: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
             if comps.iter().any(|c| c == ".git") {
@@ -1740,7 +2031,9 @@ impl App {
             if ignored_path && !in_tab {
                 continue;
             }
-            let exists = p.exists();
+            // Rafale : le dossier sera relu, inutile d'interroger le disque pour chaque fichier.
+            let relu = in_tab && !in_repo && p.parent().is_some_and(|d| self.tabs.iter().all(|t| !t.montre(d) || t.a_relire));
+            let exists = if relu { first != Act::Removed } else { p.exists() };
             let fin = match (exists, first) {
                 (false, Act::Created) => {
                     // fichier temporaire créé puis supprimé (écriture atomique) : on ignore
@@ -1751,13 +2044,20 @@ impl App {
                 (true, Act::Created) => Act::Created,
                 (true, _) => Act::Modified,
             };
-            let applied = self.apply_path(&p, Some(fin)).unwrap_or(fin);
+            let applied = if self.tabs.iter().any(|t| !t.a_relire && p.parent().is_some_and(|d| t.montre(d))) {
+                self.apply_path(&p, Some(fin)).unwrap_or(fin)
+            } else {
+                fin
+            };
+            for t in self.tabs.iter_mut().filter(|t| t.a_relire && p.parent().is_some_and(|d| t.montre(d))) {
+                t.marks.insert(p.clone(), Mark { at: Instant::now(), kind: fin });
+            }
             self.thumbs.invalidate(&p);
             self.sysicons.invalidate(&p);
             if self.sizes.invalidate(&p) {
                 self.sizes_for = None;
             }
-            if in_tab && exists && p.is_dir() {
+            if in_tab && !relu && exists && p.is_dir() {
                 self.dates.refresh(p.clone());
             }
             if self.preview_cache.as_ref().map(|c| c.0 == p).unwrap_or(false) {
@@ -1778,7 +2078,7 @@ impl App {
             if sel_abs.as_ref() == Some(&p) {
                 self.diff_dirty = true;
             }
-            if exists && p.is_dir() && applied == Act::Modified {
+            if exists && !relu && p.is_dir() && applied == Act::Modified {
                 continue;
             }
             if in_repo && p.file_name().map(|n| n == ".gitignore").unwrap_or(false) {
@@ -1821,6 +2121,34 @@ impl App {
                 self.activity.truncate(300);
             }
         }
+        if !self.evenements.is_empty() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Dossiers où trop de choses changent d'un coup, ou pendant qu'on les lit : à relire en entier.
+    fn reperer_rafales(&mut self, neufs: &[(PathBuf, Act)]) {
+        for t in &mut self.tabs {
+            let n = neufs.iter().filter(|(p, _)| p.parent().is_some_and(|d| t.montre(d))).count();
+            t.a_relire |= n > RAFALE.max(t.entries.len() / 50) || n > 0 && t.loading;
+        }
+    }
+
+    /// Relit les dossiers des rafales, une fois celles-ci passées (au plus toutes les 300 ms).
+    fn relire_rafales(&mut self) {
+        for i in 0..self.tabs.len() {
+            let t = &self.tabs[i];
+            if !t.a_relire || t.loading {
+                continue;
+            }
+            let attente = Duration::from_millis(300).saturating_sub(t.lu_a.elapsed());
+            if attente.is_zero() && self.evenements.is_empty() {
+                self.tabs[i].a_relire = false;
+                self.start_load(i);
+            } else {
+                self.ctx.request_repaint_after(attente.max(Duration::from_millis(16)));
+            }
+        }
     }
 
     /// Le dossier affiché a-t-il disparu ? La surveillance n'en dit rien : elle s'arrête avec lui.
@@ -1844,12 +2172,13 @@ impl App {
                 LoadMsg::Dir { tab, generation, res, ms } => {
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.generation == generation) else { continue };
                     t.loading = false;
+                    t.lu_a = Instant::now();
                     t.load_ms = ms;
                     match res {
                         Ok(mut v) => {
                             // Actualiser : les dossiers dépliés restent en place, relus juste après
                             v.extend(t.entries.drain(..).filter(|e| e.niveau > 0));
-                            t.entries = v;
+                            *t.entries = v;
                             t.error = None;
                             relire.extend(t.deplies.iter().map(|d| (tab, d.clone())));
                         }
@@ -1873,7 +2202,7 @@ impl App {
                         if t.revealed.as_ref().is_some_and(|r| same_path(&r.0, &f)) {
                             t.revealed = Some((f.clone(), Instant::now())); // surligné à l'affichage
                         }
-                        t.selected = [f.clone()].into_iter().collect();
+                        *t.selected = [f.clone()].into_iter().collect();
                         t.cursor = Some(f.clone());
                         t.anchor = Some(f);
                         t.scroll_to = None; // recalculé après le tri
@@ -1942,10 +2271,19 @@ impl App {
     fn process_ops(&mut self) {
         while let Ok(ev) = self.ops.rx.try_recv() {
             match ev {
-                OpEvent::Progress { label, avance } => self.progress = Some((label, avance)),
-                OpEvent::Finished { label, errors, touched, undo, moved, mut blocage } => {
+                OpEvent::Progress { label, avance } => {
+                    self.debit.noter(&avance);
+                    self.progress = Some((label, avance));
+                }
+                OpEvent::Finished(f) => {
+                    let crate::ops::Fini { label, errors, touched, undo, reste, sens, moved, mut blocage, question } = *f;
                     self.progress = None;
+                    self.debit = Default::default();
                     self.ops_finies += 1;
+                    if let Some(t) = question {
+                        self.conflits.push_back((t, self.ops_finies));
+                        continue;
+                    }
                     self.fin_du_couper();
                     self.follow_moves(&moved);
                     if let Some(d) = self.doublons.as_mut() {
@@ -1955,10 +2293,17 @@ impl App {
                         self.apply_path(p, None);
                         self.sizes.invalidate(p);
                     }
-                    match (undo, &mut blocage) {
-                        // (annulation arrêtée : reprise par « Réessayer », sinon remise dans la pile)
-                        (Some(u), Some(b)) if b.reprise.annulation() => b.annuler = Some(u),
-                        (Some(u), _) => self.empiler(u),
+                    // (un travail neuf : plus rien à rétablir)
+                    if sens == Sens::Neuf && (undo.is_some() || !touched.is_empty()) {
+                        self.refaire.clear();
+                    }
+                    if let Some(u) = undo {
+                        self.empiler(u, if sens == Sens::Annule { Sens::Annule } else { Sens::Refait });
+                    }
+                    match (reste, &mut blocage) {
+                        // (arrêtée en route : reprise par « Réessayer », sinon remise dans sa pile)
+                        (Some(u), Some(b)) => b.annuler = Some((u, sens)),
+                        (Some(u), None) => self.rendre(u, sens),
                         _ => {}
                     }
                     self.sizes_for = None; // recalculer les tailles affichées
@@ -1994,18 +2339,54 @@ impl App {
         }
     }
 
-    fn empiler(&mut self, u: crate::ops::Undo) {
-        self.undo.push(u);
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
+    /// De quoi revenir sur ce qui vient de finir : Ctrl+Y après une annulation, Ctrl+Z sinon (un
+    /// travail neuf fait oublier ce qu'on pouvait rétablir).
+    fn empiler(&mut self, u: Undo, sens: Sens) {
+        if sens == Sens::Neuf {
+            self.refaire.clear();
         }
+        let pile = if sens == Sens::Annule { &mut self.refaire } else { &mut self.undo };
+        pile.push(u);
+        if pile.len() > 100 {
+            pile.remove(0);
+        }
+    }
+
+    /// Ctrl+Z ou Ctrl+Y qui n'est pas allé au bout : revient dans la pile d'où il sort.
+    fn rendre(&mut self, u: Undo, sens: Sens) {
+        self.empiler(u, if sens == Sens::Refait { Sens::Annule } else { Sens::Refait });
     }
 
     /// Question « Fichier utilisé » fermée sans réessayer.
     pub fn laisser_blocage(&mut self) {
-        if let Some(u) = self.blocage.take().and_then(|b| b.annuler) {
-            self.empiler(u);
+        if let Some((u, sens)) = self.blocage.take().and_then(|b| b.annuler) {
+            self.rendre(u, sens);
         }
+    }
+
+    /// Noms déjà pris : réponse à la première question en attente (`None` : ne rien faire).
+    pub fn repondre_conflit(&mut self, choix: Option<Conflit>) {
+        let Some((t, fin)) = self.conflits.pop_front() else { return };
+        let coupe = self.coupe.as_ref().is_some_and(|c| c.1 == fin);
+        let Some(choix) = choix else {
+            if coupe {
+                self.coupe = None; // (reste dans le presse-papiers)
+            }
+            return;
+        };
+        self.ops.submit(match choix {
+            Conflit::Deux => t.op(),
+            Conflit::Remplacer => t.fusion(false),
+            Conflit::Ignorer => t.fusion(true),
+        });
+        if let (Some(c), true) = (&mut self.coupe, coupe) {
+            c.1 = self.ops.derniere();
+        }
+    }
+
+    /// Copie ou déplacement demandé à la main : une question si des noms sont déjà pris là-bas.
+    fn transferer(&mut self, srcs: Vec<PathBuf>, dst: PathBuf, deplacer: bool) {
+        self.ops.submit(Op::Verifier(Transfert { srcs, dst, deplacer }));
     }
 
     /// Fermer la fenêtre couperait-il quelque chose ? (`derniere` : Files s'arrête avec elle)
@@ -2115,6 +2496,7 @@ impl App {
                             }
                             self.bursts.add_raw(&root, r.raw);
                             self.bursts.set_snapshot(&root, r.post);
+                            self.bursts.enregistrer();
                             let mut msg = if redo { tr!("Passe rétablie ({n} fichier)|Passe rétablie ({n} fichiers)", n = n) } else { tr!("Passe annulée : {n} fichier remis comme avant|Passe annulée : {n} fichiers remis comme avant", n = n) };
                             if kept > 0 {
                                 msg = tr!("{debut} ; {n} laissé tel quel (état d’avant inconnu)|{debut} ; {n} laissés tels quels (état d’avant inconnu)", debut = msg, n = kept);
@@ -2267,6 +2649,7 @@ impl App {
         // Instantané de base seulement en vue Dev (les passes n'y sont enregistrées que là) :
         // ouvrir un dépôt en vue Bureau n'écrit rien dans son .git.
         if self.s.dev {
+            self.bursts.relire();
             if let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) {
                 if let Some(q) = self.bursts.watch_repo(&root) {
                     self.git.send(git::Req::Snapshot { root: q.root, base: q.base, files: q.files, why: 0 });
@@ -2439,7 +2822,7 @@ impl App {
                 }
                 self.apply(Action::ShowInFolder(p));
                 #[cfg(windows)]
-                crate::shellwin::banc_log(&format!("sélection {} {:?}", self.tab().path.display(), self.tab().selected));
+                crate::shellwin::banc_log(&format!("sélection {} {:?}", self.tab().path.display(), *self.tab().selected));
                 continue;
             }
             #[cfg(windows)]
@@ -2453,6 +2836,7 @@ impl App {
         self.process_loads();
         self.verifier_presence();
         self.process_watch();
+        self.relire_rafales();
         self.process_ops();
         self.process_git();
         self.tick_settings();
@@ -2568,11 +2952,7 @@ impl App {
             let mv = drop_moves(&dropped, &dst, winx::key_down(0x10), winx::key_down(0x11));
             #[cfg(windows)]
             crate::shellwin::banc_log(&format!("dépôt reçu {dropped:?} → {}", if mv { "déplacer" } else { "copier" }));
-            if mv {
-                self.ops.submit(Op::Move { srcs: dropped, dst });
-            } else {
-                self.ops.submit(Op::Copy { srcs: dropped, dst });
-            }
+            self.transferer(dropped, dst, mv);
         }
         // Glisser hors de la fenêtre : on passe la main au glisser-déposer de Windows.
         if let Some(payload) = egui::DragAndDrop::payload::<DragPaths>(&self.ctx) {
@@ -2608,8 +2988,8 @@ impl App {
         // Ctrl+1 / Ctrl+2 : liste / grille, par la touche physique (marche aussi en AZERTY).
         if !ctx.egui_wants_keyboard_input() {
             match socle::keys::consume_ctrl_digit(&ctx) {
-                Some(1) => (self.s.grid, self.s.space_map) = (false, false),
-                Some(2) => (self.s.grid, self.s.space_map) = (true, false),
+                Some(1) => self.choisir_vue(false),
+                Some(2) => self.choisir_vue(true),
                 Some(3) => self.s.space_map = true,
                 _ => {}
             }
@@ -2657,6 +3037,7 @@ impl App {
             self.v_was_down = down;
         }
         let tab_count = self.tabs.len();
+        let (grille, mut vue) = (self.grille(), None);
         let mut focus_search = false;
         let grid_cols = ctx.data(|d| d.get_temp::<usize>(egui::Id::new("grid_cols"))).unwrap_or(1).max(1);
         ctx.input_mut(|i| {
@@ -2711,10 +3092,10 @@ impl App {
             }
             // Liste / grille : Ctrl+Maj+L / Ctrl+Maj+G (tous claviers), Ctrl+1 / Ctrl+2 (QWERTY).
             if i.consume_key(M::COMMAND | M::SHIFT, Key::L) {
-                (self.s.grid, self.s.space_map) = (false, false);
+                vue = Some(false);
             }
             if i.consume_key(M::COMMAND | M::SHIFT, Key::G) {
-                (self.s.grid, self.s.space_map) = (true, false);
+                vue = Some(true);
             }
             if i.consume_key(M::COMMAND | M::SHIFT, Key::M) {
                 self.s.space_map = true;
@@ -2763,6 +3144,10 @@ impl App {
             if i.consume_key(M::NONE, Key::Backspace) {
                 acts.push(Action::Up);
             }
+            // (Ctrl+Maj+A d'abord : `consume_key` sans Maj l'accepterait aussi)
+            if i.consume_key(M::COMMAND | M::SHIFT, Key::A) {
+                acts.push(Action::InvertSel);
+            }
             if i.consume_key(M::COMMAND, Key::A) {
                 acts.push(Action::SelectAll);
             }
@@ -2772,6 +3157,9 @@ impl App {
                 } else if let Some(c) = self.tabs[self.active].cursor.clone() {
                     acts.push(Action::StartRename(c));
                 }
+            }
+            if i.consume_key(M::COMMAND, Key::Y) || i.consume_key(M::COMMAND | M::SHIFT, Key::Z) {
+                acts.push(Action::Redo);
             }
             if i.consume_key(M::COMMAND, Key::Z) {
                 acts.push(Action::Undo);
@@ -2805,7 +3193,7 @@ impl App {
                 }
             }
             // Déplacement du curseur
-            let step = if self.s.grid { grid_cols } else { 1 };
+            let step = if grille { grid_cols } else { 1 };
             let page = ((self.tabs[self.active].view_h / 28.0) as usize).max(1);
             let mut mv: Option<(isize, bool)> = None;
             for (key, d) in [
@@ -2818,7 +3206,7 @@ impl App {
                 (Key::End, isize::MAX / 2),
                 (Key::Home, isize::MIN / 2),
             ] {
-                if !self.s.grid && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+                if !grille && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
                     // liste : déplier puis entrer, replier puis remonter
                     let t = &self.tabs[self.active];
                     if t.arbre && i.consume_key(M::NONE, key) {
@@ -2875,6 +3263,9 @@ impl App {
         if (paste_now || pasted_text) && !typing {
             acts.push(Action::Paste(self.tab().path.clone()));
         }
+        if let Some(g) = vue {
+            self.choisir_vue(g);
+        }
         self.actions.extend(acts);
     }
 
@@ -2902,6 +3293,10 @@ impl App {
             L::Navigateur(p) | L::Windows(p) => open::that_detached(&p),
             L::OuvrirAvec(p) => {
                 winx::open_with(&p);
+                Ok(())
+            }
+            L::Ejecter(p) => {
+                winx::ejecter(&p);
                 Ok(())
             }
         };
@@ -3075,11 +3470,23 @@ impl App {
                 t.selected.clear();
                 t.renaming = None;
             }
+            Action::InvertSel => {
+                let t = self.tab_mut();
+                let src = t.source();
+                let autres: HashSet<PathBuf> = t.view.iter().filter_map(|&i| src.get(i)).filter(|e| !t.selected.contains(&e.path)).map(|e| e.path.clone()).collect();
+                *t.selected = autres;
+            }
+            Action::Ejecter(racine) => {
+                // Files le premier : ses surveillances tiennent des dossiers ouverts sur ce disque.
+                self.ejecte = Some((racine.clone(), Instant::now()));
+                self.sync_watches();
+                self.lancer(crate::viewer::Lancement::Ejecter(racine));
+            }
             Action::SelectAll => {
                 let t = self.tab_mut();
                 let src = t.source();
                 let all: HashSet<PathBuf> = t.view.iter().filter_map(|&i| src.get(i)).map(|e| e.path.clone()).collect();
-                t.selected = all;
+                *t.selected = all;
             }
             Action::Copy(cut) => {
                 let sel = self.tab().selection();
@@ -3109,11 +3516,11 @@ impl App {
                     if cut {
                         // (vidé quand ils sont partis, pas avant : voir `fin_du_couper`)
                         if self.coupe.as_ref().is_none_or(|c| c.0 != files) {
-                            self.ops.submit(Op::Move { srcs: files.clone(), dst });
+                            self.transferer(files.clone(), dst, true);
                             self.coupe = Some((files, self.ops.derniere()));
                         }
                     } else {
-                        self.ops.submit(Op::Copy { srcs: files, dst });
+                        self.transferer(files, dst, false);
                     }
                 }
             }
@@ -3159,7 +3566,7 @@ impl App {
                 match crate::copie::renommer(&r.path, &target) {
                     Ok(()) => {
                         self.follow_moves(&[(r.path.clone(), target.clone())]);
-                        self.undo.push(crate::ops::Undo::Moved(vec![(r.path.clone(), target.clone())]));
+                        self.empiler(Undo::Moved(vec![(r.path.clone(), target.clone())]), Sens::Neuf);
                         self.apply_path(&r.path, None);
                         self.apply_path(&target, None);
                         self.recompute_view(self.active);
@@ -3182,7 +3589,7 @@ impl App {
                 let r = if folder { std::fs::create_dir(&p) } else { std::fs::write(&p, b"") };
                 match r {
                     Ok(()) => {
-                        self.undo.push(crate::ops::Undo::Created(vec![p.clone()]));
+                        self.empiler(Undo::Created(vec![p.clone()]), Sens::Neuf);
                         self.apply_path(&p, None);
                         self.recompute_view(self.active);
                         self.apply(Action::Select { path: p.clone(), ctrl: false, shift: false });
@@ -3238,7 +3645,8 @@ impl App {
                 }
                 // (même règle que Windows et qu'un dépôt venu d'une autre appli)
                 let maj = self.ctx.input(|i| i.modifiers.shift);
-                self.ops.submit(if drop_moves(&paths, &dst, maj, copy) { Op::Move { srcs: paths, dst } } else { Op::Copy { srcs: paths, dst } });
+                let deplacer = drop_moves(&paths, &dst, maj, copy);
+                self.transferer(paths, dst, deplacer);
             }
             Action::Refresh => {
                 let i = self.active;
@@ -3333,18 +3741,17 @@ impl App {
                 }
             }
             Action::StartSearch => self.start_search(),
-            Action::Undo => match self.undo.pop() {
-                Some(u) => {
-                    let label = u.label();
-                    match u {
-                        crate::ops::Undo::Created(v) => self.ops.submit(Op::TrashForUndo(v)),
-                        crate::ops::Undo::Moved(v) => self.ops.submit(Op::MoveBack(v)),
-                        crate::ops::Undo::Trashed { paths, at } => self.ops.submit(Op::Restore { paths, since: at }),
-                    }
-                    self.toast(tr!("Annulation : {label}", label = label), false);
-                }
-                None => self.toast(tr!("Rien à annuler"), false),
-            },
+            Action::Undo | Action::Redo => {
+                let refaire = matches!(a, Action::Redo);
+                let quoi = if refaire { self.refaire.pop() } else { self.undo.pop() };
+                let Some(quoi) = quoi else {
+                    self.toast(if refaire { tr!("Rien à rétablir") } else { tr!("Rien à annuler") }, false);
+                    return;
+                };
+                let label = quoi.label(refaire);
+                self.toast(if refaire { tr!("Rétablissement : {label}", label = label) } else { tr!("Annulation : {label}", label = label) }, false);
+                self.ops.submit(Op::Defaire { quoi, refaire });
+            }
             Action::Zip(paths) => {
                 if paths.is_empty() {
                     return;
@@ -3388,10 +3795,14 @@ impl App {
                 if sel.is_empty() {
                     return;
                 }
-                self.ops.submit(if mv { Op::Move { srcs: sel, dst } } else { Op::Copy { srcs: sel, dst } });
+                self.transferer(sel, dst, mv);
             }
             Action::OpenGoto => {
-                self.goto = Some(Goto { query: String::new(), sel: 0, fresh: true, hits: vec![], hits_q: String::new(), folders: vec![], folders_q: None })
+                let (tx, rx) = unbounded();
+                self.goto = Some(Goto { query: String::new(), sel: 0, fresh: true, resultats: vec![], demandee: None, repondue: None, entree: None, tx, rx });
+                if let Some(i) = &self.index {
+                    i.demander();
+                }
             }
             Action::FullView(p) if crate::coffre::est_coffre(&p) => self.coffre_montrer(Some(p)),
             Action::FullView(p) => {
@@ -3533,7 +3944,7 @@ impl App {
     }
 
     pub fn question_posee(&self) -> bool {
-        self.confirm.is_some() || self.blocage.is_some() || self.fermeture == Fermeture::Question
+        self.confirm.is_some() || self.blocage.is_some() || !self.conflits.is_empty() || self.fermeture == Fermeture::Question
     }
 
     pub fn cancel_ops(&self) {

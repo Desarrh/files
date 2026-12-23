@@ -54,7 +54,7 @@ use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use std::num::NonZeroU32;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -223,6 +223,8 @@ struct Runner {
     active: u64,
     /// Réglages communs tels que toutes les fenêtres les connaissent.
     communs: serde_json::Map<String, serde_json::Value>,
+    /// Réglages mal lus : à dire dans la première fenêtre.
+    souci: Option<String>,
     settings: Option<app::Settings>,
     /// Instance principale : écoute les instances suivantes une fois l'app créée.
     instance: Option<socle::instance::Instance>,
@@ -365,6 +367,7 @@ impl Runner {
 
     fn fermer_vraiment(&mut self, el: &ActiveEventLoop, i: usize) {
         if self.fenetres.len() > 1 {
+            self.fenetres[i].app.bursts.fermer();
             return self.fermer(i);
         }
         self.save();
@@ -431,6 +434,9 @@ impl ApplicationHandler<UserEvent> for Runner {
         let autres = if seul { vec![] } else { s.fenetres.clone() };
         self.ouvrir(el, s.window, true, |ctx, _| app::App::new(ctx, s));
         let premiere = &mut self.fenetres[0].app;
+        if let Some(m) = self.souci.take() {
+            premiere.toast(m, true);
+        }
         if let Ok(serde_json::Value::Object(m)) = serde_json::to_value(premiere.settings_for_save()) {
             self.communs = m;
         }
@@ -453,6 +459,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         let Some(i) = self.rang(id) else { return };
         let f = &mut self.fenetres[i];
         let resp = f.gfx.egui.on_window_event(&f.gfx.window, &event);
+        let mut relire = false;
         match event {
             WindowEvent::CloseRequested => self.demander_fermeture(el, i),
             WindowEvent::RedrawRequested => {
@@ -465,6 +472,7 @@ impl ApplicationHandler<UserEvent> for Runner {
             _ => {
                 if matches!(event, WindowEvent::Focused(true)) {
                     self.active = f.app.id;
+                    relire = true;
                     // (fenêtre rouverte avant la fin : la question revient)
                     if f.app.fermeture == app::Fermeture::Attend {
                         f.app.fermeture = app::Fermeture::Question;
@@ -474,6 +482,9 @@ impl ApplicationHandler<UserEvent> for Runner {
                     f.gfx.window.request_redraw();
                 }
             }
+        }
+        if relire {
+            self.fenetres[0].app.relire_reglages();
         }
     }
 
@@ -490,8 +501,16 @@ impl ApplicationHandler<UserEvent> for Runner {
                 }
             }
             UserEvent::Quitter => {
-                // (une copie vient de commencer : on reste, Copper remet sa mise à jour à plus tard)
-                if !occupe::en_cours() {
+                if socle::arret::en_cours() {
+                    // Windows s'éteint (il attend 4,5 s) : la copie s'arrête proprement, sans question.
+                    self.fenetres.iter().for_each(|f| f.app.ops.arreter());
+                    let fin = Instant::now() + Duration::from_secs(3);
+                    while self.fenetres.iter().any(|f| f.app.ops.occupe()) && Instant::now() < fin {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    el.exit();
+                } else if !occupe::en_cours() {
+                    // (une copie vient de commencer : on reste, Copper remet sa mise à jour à plus tard)
                     el.exit();
                 }
             }
@@ -554,6 +573,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         coffre::fermer();
         self.save();
         for f in &mut self.fenetres {
+            f.app.bursts.fermer();
             f.shellwin = None;
         }
     }
@@ -638,13 +658,13 @@ fn main() {
         let _ = p2.send_event(UserEvent::RepaintAt(0, Instant::now() + info.delay));
     });
     let _ = app::CTX_COMMUN.set(commun);
-    let mut settings = app::Settings::load();
+    let (mut settings, souci) = app::Settings::lire();
     let mesure = mesure::Mesure::depuis_env();
     if let Some(m) = &mesure {
         m.regler(&mut settings);
     }
     // Langue de l'interface (avant la 1re image) : celle des réglages, sinon celle de Windows.
     socle::i18n::init(&[("en", include_str!("../lang/en.txt"))], &settings.langue);
-    let mut runner = Runner { proxy, fenetres: vec![], active: 0, communs: Default::default(), settings: Some(settings), instance, started: false, mesure };
+    let mut runner = Runner { proxy, fenetres: vec![], active: 0, communs: Default::default(), settings: Some(settings), souci, instance, started: false, mesure };
     let _ = event_loop.run_app(&mut runner);
 }

@@ -177,6 +177,15 @@ pub fn human_size(n: u64) -> String {
     if fr { format!("{} {}", s.replace('.', ","), u[i]) } else { format!("{s} {}", u[i]) }
 }
 
+/// Durée restante : « 12 s », « 3 min », « 1 h 05 ».
+pub fn human_duree(s: u64) -> String {
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s.div_ceil(60)),
+        _ => format!("{} h {:02}", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// Date lisible (« il y a 5 min », « hier 14:02 », « 03/11/2026 09:15 ») ; en anglais, format
 /// américain (« 5 min ago », « yesterday 2:02 PM », « 11/3/2026 9:15 AM »).
 pub fn human_time(t: Option<SystemTime>) -> String {

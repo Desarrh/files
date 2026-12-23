@@ -68,7 +68,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - **Global search, Everything-style without a service**: all file names of fixed drives in one compact
   lowercase arena (~40 bytes per file), searched with a single `memmem` pass; the real file-name case is
   read back only for the handful of results shown. (Everything stays live by reading the NTFS USN journal
-  from an admin service; here the index is rebuilt at startup and every 6 hours, and the *Recent* tab
+  from an admin service; here the index is rebuilt every 6 hours, or when you use it and it is over 10 minutes old, at background priority, and the *Recent* tab
   covers the gap live. Never indexed: `Windows`, `WinSxS`, `.git`, `$Recycle.Bin`, `System Volume Information`
   and build folders such as `target`, `node_modules`, `obj`; removable and network drives are skipped.)
 - **Thumbnails** are decoded on 2–4 worker threads: almost every image format (PNG, JPEG, WebP, AVIF, TIFF,
@@ -88,7 +88,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   right-click a tab (or drag it out) to give it its own window. Without tabs, each folder you open gets a window. All windows
   share one process, one index and the same settings
 - <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> reopens a closed tab; <kbd>Ctrl</kbd>+wheel changes the thumbnail size
-- Detailed list (natural sort, date, type, size) or thumbnail grid; a folder's date is that of the newest item inside it (computed in the background); sorting by date mixes files and folders, newest first in Downloads; each folder remembers its sort; preview pane (image, video frame, text/code)
+- Detailed list (natural sort, date, type, size) or thumbnail grid; a folder's date is that of the newest item inside it (computed in the background); sorting by date mixes files and folders, newest first in Downloads; each folder remembers its sort and its view (list or grid; can be turned off); preview pane (image, video frame, text/code)
 - <kbd>Space</kbd>: quick look in Lecteur universel when it is installed (toggle in the `⋯` menu), otherwise the
   built-in full-screen preview, arrow keys to flip through files
 - Dual pane (<kbd>F3</kbd>), <kbd>F6</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> copy / move to the other pane
@@ -123,7 +123,10 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - Rename (<kbd>F2</kbd>, extension preserved), **batch rename** (pattern `{nom} {n:3} {ext} {date}`, find/replace, regex, conflict preview)
 - **Paste an image or text** from the clipboard: it becomes a `.png` or `.txt` file in the folder (vault secrets are refused)
 - Progress of a copy on the taskbar button, even when the window is minimized
-- **Undo** (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, last 100 steps) for copy, move, rename and batch rename, new folder or file,
+- **Same name already there?** One question for the whole copy: keep both, replace (folders are merged, the old files go to the
+  Recycle Bin) or skip
+- Speed and time left of a copy, and *Eject* in the right-click menu of a USB drive
+- **Undo** (<kbd>Ctrl</kbd>+<kbd>Z</kbd>, last 100 steps) and **redo** (<kbd>Ctrl</kbd>+<kbd>Y</kbd>) for copy, move, rename and batch rename, new folder or file,
   recycle bin, zip, unzip, conversions
 - **File in use?** When something can't be copied, moved, renamed or deleted because another program has it open, Files
   names that program and offers to try again (only what is left). It never closes a program
@@ -146,7 +149,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
   `.gitignore` hidden (nested `.gitignore` files are not read)
 - **Agent passes**: changes made in a row (by an AI agent, a build…) are grouped into passes (20 s of silence
   closes one); see the combined diff of a pass, **undo the whole pass** (files back to the exact bytes they had
-  before it) and redo it. Recorded only in a git repo, while the Dev view is open. Uses git snapshots through a
+  before it) and redo it, even after Files was closed. Recorded only in a git repo, while the Dev view is open. Uses git snapshots through a
   temporary index: your index, branch and history are never touched, but `.git/objects` gets unreferenced objects
   (up to 5,000 files / 256 MB for the first snapshot; `git gc` removes them). Files over 64 MB are not restored.
 
@@ -294,7 +297,7 @@ Shared code (theme, icons, widgets, image decoders, settings, single instance, s
 ## Known limitations
 
 - Windows only.
-- The global index is rebuilt every 6 hours: a file created since may be missing from <kbd>Ctrl</kbd>+<kbd>P</kbd>
+- The global index is rebuilt every 6 hours, or when you use it and it is over 10 minutes old: a file created since may be missing from <kbd>Ctrl</kbd>+<kbd>P</kbd>
   (the *Recent* tab, on the other hand, is live).
 - Recursive search stops at 20,000 results; <kbd>Enter</kbd> opens at most 16 selected items; diffs are cut at
   20,000 lines.

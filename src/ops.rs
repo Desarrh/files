@@ -24,14 +24,70 @@ pub enum Op {
     Unzip { zip: PathBuf, dst: PathBuf },
     /// Conversion par le lecteur universel.
     Convert { viewer: PathBuf, fmt: String, files: Vec<PathBuf> },
-    /// Annulation d'une création : corbeille, sans nouvelle entrée d'annulation.
-    TrashForUndo(Vec<PathBuf>),
-    /// Annulation : remettre des fichiers déplacés/renommés à leur place (to → from).
-    MoveBack(Vec<(PathBuf, PathBuf)>),
+    /// Copie ou déplacement demandé à la main : des noms existent déjà là-bas ? `Finished` rapporte
+    /// la question, rien n'est fait. Sinon l'opération a lieu.
+    Verifier(Transfert),
+    /// (source, place exacte) : fusionne les dossiers, et remplace les fichiers qui y sont déjà, ou
+    /// les laisse (`garder`).
+    Fusionner { paires: Vec<(PathBuf, PathBuf)>, deplacer: bool, garder: bool },
+    /// Ctrl+Z, ou Ctrl+Y (`refaire`).
+    Defaire { quoi: Undo, refaire: bool },
     /// Renommage en lot (ancien → nouveau).
     Rename(Vec<(PathBuf, PathBuf)>),
-    /// Annulation : restaurer depuis la corbeille.
-    Restore { paths: Vec<PathBuf>, since: SystemTime },
+}
+
+/// Copie ou déplacement de plusieurs éléments vers un dossier.
+#[derive(Clone)]
+pub struct Transfert {
+    pub srcs: Vec<PathBuf>,
+    pub dst: PathBuf,
+    pub deplacer: bool,
+}
+
+impl Transfert {
+    /// Les deux gardés : « nom (2) ».
+    pub fn op(self) -> Op {
+        if self.deplacer { Op::Move { srcs: self.srcs, dst: self.dst } } else { Op::Copy { srcs: self.srcs, dst: self.dst } }
+    }
+
+    /// Place naturelle d'un élément à l'arrivée.
+    pub fn place(&self, s: &Path) -> PathBuf {
+        self.dst.join(name_of(s))
+    }
+
+    /// Remplacer ce qui existe là-bas, ou le garder et ne prendre que le reste.
+    pub fn fusion(self, garder: bool) -> Op {
+        let mut promis = std::collections::HashSet::new();
+        let mut paires = Vec::new();
+        for s in &self.srcs {
+            let naturelle = self.place(s);
+            let clef = naturelle.to_string_lossy().to_lowercase();
+            // (dupliquer sur place, ou deux sources du même nom : « nom (2) »)
+            if crate::app::same_path(s, &naturelle) || promis.contains(&clef) {
+                if !(self.deplacer && crate::app::same_path(s, &naturelle)) {
+                    paires.push((s.clone(), place(s, &self.dst, &mut promis)));
+                }
+            } else {
+                promis.insert(clef);
+                paires.push((s.clone(), naturelle));
+            }
+        }
+        Op::Fusionner { paires, deplacer: self.deplacer, garder }
+    }
+
+    /// Éléments dont le nom est pris à l'arrivée (dupliquer dans le même dossier n'en est pas un).
+    pub fn pris(&self) -> Vec<PathBuf> {
+        self.srcs.iter().filter(|s| !name_of(s).is_empty() && !s.parent().is_some_and(|p| crate::app::same_path(p, &self.dst)) && self.place(s).symlink_metadata().is_ok()).cloned().collect()
+    }
+}
+
+/// Ce que `Finished` clôt.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Sens {
+    #[default]
+    Neuf,
+    Annule,
+    Refait,
 }
 
 /// Ce qu'il faut pour défaire une opération.
@@ -43,24 +99,32 @@ pub enum Undo {
     Moved(Vec<(PathBuf, PathBuf)>),
     /// Fichiers mis à la corbeille → les restaurer.
     Trashed { paths: Vec<PathBuf>, at: SystemTime },
+    /// Plusieurs étapes, dans l'ordre où elles ont eu lieu.
+    Suite(Vec<Undo>),
 }
 
 impl Undo {
-    pub fn label(&self) -> String {
+    /// `refaire` : pour Ctrl+Y (rétablir une création, c'est la ressortir de la Corbeille).
+    pub fn label(&self, refaire: bool) -> String {
         match self {
+            Undo::Created(v) if refaire => tr!("mise à la corbeille de {n} élément|mise à la corbeille de {n} éléments", n = v.len()),
+            Undo::Trashed { paths, .. } if refaire => tr!("création de {n} élément|création de {n} éléments", n = paths.len()),
             Undo::Created(v) => tr!("création de {n} élément|création de {n} éléments", n = v.len()),
             Undo::Moved(v) => tr!("déplacement/renommage de {n} élément|déplacement/renommage de {n} éléments", n = v.len()),
             Undo::Trashed { paths, .. } => tr!("mise à la corbeille de {n} élément|mise à la corbeille de {n} éléments", n = paths.len()),
+            // (remplacement : la dernière étape dit l'essentiel)
+            Undo::Suite(v) => if refaire { v.first() } else { v.last() }.map(|u| u.label(refaire)).unwrap_or_default(),
         }
+    }
+
+    /// `None` s'il n'y a rien.
+    fn suite(v: Vec<Option<Undo>>) -> Option<Undo> {
+        let mut v: Vec<Undo> = v.into_iter().flatten().collect();
+        if v.len() > 1 { Some(Undo::Suite(v)) } else { v.pop() }
     }
 }
 
 impl Op {
-    /// Annulation d'une opération précédente (Ctrl+Z).
-    pub fn annulation(&self) -> bool {
-        matches!(self, Op::MoveBack(_) | Op::TrashForUndo(_) | Op::Restore { .. })
-    }
-
     /// Nom de l'opération (barre de progression, toast de fin), dans la langue du moment.
     fn label(&self) -> &'static str {
         match self {
@@ -72,7 +136,10 @@ impl Op {
             Op::Zip { .. } => tr!("Compression"),
             Op::Unzip { .. } => tr!("Extraction"),
             Op::Convert { .. } => tr!("Conversion"),
-            Op::MoveBack(_) | Op::Restore { .. } | Op::TrashForUndo(_) => tr!("Annulation"),
+            Op::Defaire { refaire: false, .. } => tr!("Annulation"),
+            Op::Defaire { refaire: true, .. } => tr!("Rétablissement"),
+            Op::Verifier(Transfert { deplacer: true, .. }) | Op::Fusionner { deplacer: true, .. } => tr!("Déplacement"),
+            Op::Verifier(_) | Op::Fusionner { .. } => tr!("Copie"),
             Op::Rename(_) => tr!("Renommage"),
         }
     }
@@ -80,8 +147,24 @@ impl Op {
 
 pub enum OpEvent {
     Progress { label: &'static str, avance: Avance },
-    /// `moved` : (avant, après) des éléments renommés ou déplacés (couleurs et épingles les suivent).
-    Finished { label: &'static str, errors: Vec<String>, touched: Vec<PathBuf>, undo: Option<Undo>, moved: Vec<(PathBuf, PathBuf)>, blocage: Option<Box<crate::bloque::Blocage>> },
+    Finished(Box<Fini>),
+}
+
+#[derive(Default)]
+pub struct Fini {
+    pub label: &'static str,
+    pub errors: Vec<String>,
+    pub touched: Vec<PathBuf>,
+    /// De quoi revenir en arrière (`sens` : Ctrl+Z, ou Ctrl+Y après une annulation).
+    pub undo: Option<Undo>,
+    /// Annulation arrêtée en route : ce qu'il en reste à faire.
+    pub reste: Option<Undo>,
+    pub sens: Sens,
+    /// (avant, après) des éléments renommés ou déplacés (couleurs et épingles les suivent).
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    pub blocage: Option<Box<crate::bloque::Blocage>>,
+    /// Rien n'a été fait : que faire de ceux dont le nom est pris ?
+    pub question: Option<Transfert>,
 }
 
 pub struct Ops {
@@ -189,6 +272,7 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
     let mut bloques: Vec<PathBuf> = Vec::new();
     let mut sur = false; // (Windows l'a dit ; sinon, seulement si un programme est trouvé)
     let mut reprise: Option<Op> = None;
+    let (mut sens, mut reste) = (Sens::Neuf, None);
     let avancer = |a: &Avance| {
         // (en octets quand ils sont connus : un seul gros fichier avance aussi)
         if a.octets_total > 0 { barre((a.octets * 1000 / a.octets_total) as usize, 1000) } else { barre(a.fait, a.total) }
@@ -267,21 +351,27 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
             bloques = lot.restes.iter().map(|p| p.0.clone()).collect();
             reprise = Some(Op::Move { srcs: bloques.clone(), dst });
         }
-        Op::MoveBack(pairs) => {
-            // (to → from ; déjà revenus : rien à faire)
-            let retour: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(de, vers)| (vers, de)).filter(|(a, b)| a.symlink_metadata().is_ok() || b.symlink_metadata().is_err()).collect();
-            let lot = deplacer(&retour, cancel, &avancer);
-            errors.extend(lot.erreurs);
-            moved_pairs.extend(lot.faits.iter().cloned());
-            touched.extend(lot.faits.into_iter().flat_map(|(a, b)| [a, b]));
-            // Ce qui n'est pas revenu reste annulable : Ctrl+Z ou « Réessayer » recommence.
-            if !lot.restes.is_empty() {
-                sur |= lot.occupe;
-                bloques = lot.restes.iter().map(|p| p.0.clone()).collect();
-                let reste: Vec<_> = lot.restes.into_iter().map(|(a, b)| (b, a)).collect();
-                undo = Some(Undo::Moved(reste.clone()));
-                reprise = Some(Op::MoveBack(reste));
+        Op::Verifier(t) => {
+            if !t.pris().is_empty() {
+                let _ = ev.send(OpEvent::Finished(Box::new(Fini { label, question: Some(t), ..Default::default() })));
+                return true;
             }
+            return run(t.op(), ev, cancel, ctx, barre);
+        }
+        Op::Fusionner { paires, deplacer, garder } => {
+            let r = fusionner(paires, deplacer, garder, cancel, &avancer);
+            (errors, touched, undo, moved_pairs) = (r.erreurs, r.touches, r.undo, r.deplaces);
+            bloques = r.restes.iter().map(|p| p.0.clone()).collect();
+            sur = r.occupe;
+            reprise = Some(Op::Fusionner { paires: r.restes, deplacer, garder });
+        }
+        Op::Defaire { quoi, refaire } => {
+            sens = if refaire { Sens::Refait } else { Sens::Annule };
+            let r = defaire(quoi, cancel, &avancer);
+            (errors, touched, undo, moved_pairs) = (r.erreurs, r.touches, r.inverse, r.deplaces);
+            (bloques, sur) = (r.bloques, r.occupe);
+            reprise = r.reste.clone().map(|quoi| Op::Defaire { quoi, refaire });
+            reste = r.reste;
         }
         Op::Rename(pairs) => {
             let lot = deplacer(&pairs, cancel, &avancer);
@@ -313,7 +403,7 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
             }
             touched = paths;
         }
-        Op::Doublons(lots) => match crate::doublons::corbeille_possible(&lots) {
+        Op::Doublons(lots) => match crate::doublons::corbeille_possible(lots.iter().flat_map(crate::doublons::Lot::a_jeter)) {
             Err(e) => errors.push(e),
             Ok(()) => {
                 let at = SystemTime::now();
@@ -339,33 +429,6 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
             if !created.is_empty() {
                 undo = Some(Undo::Created(created));
             }
-        }
-        Op::TrashForUndo(paths) => {
-            let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
-            if !existing.is_empty() {
-                if let Err(e) = crate::corbeille::jeter(&existing) {
-                    errors.push(e);
-                    // (pas partis : encore annulables)
-                    let reste: Vec<PathBuf> = existing.iter().filter(|p| p.symlink_metadata().is_ok()).cloned().collect();
-                    if !reste.is_empty() {
-                        undo = Some(Undo::Created(reste.clone()));
-                        bloques = reste.clone();
-                        reprise = Some(Op::TrashForUndo(reste));
-                    }
-                }
-            }
-            touched = existing;
-        }
-        Op::Restore { paths, since } => {
-            if let Err(e) = crate::corbeille::restaurer(&paths, since) {
-                errors.push(e);
-                // (encore dans la Corbeille : la place est prise, ou le fichier retenu)
-                let reste: Vec<PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_err()).cloned().collect();
-                if !reste.is_empty() && errors[0] != tr!("introuvable dans la corbeille") {
-                    undo = Some(Undo::Trashed { paths: reste, at: since });
-                }
-            }
-            touched = paths;
         }
         Op::Delete(paths) => {
             let total = paths.len();
@@ -419,8 +482,195 @@ fn run(op: Op, ev: &Sender<OpEvent>, cancel: &AtomicBool, ctx: &egui::Context, b
         (sur || !programmes.is_empty()).then(|| Box::new(crate::bloque::Blocage { fichiers: bloques, programmes, reprise, annuler: None }))
     });
     let bien = errors.is_empty();
-    let _ = ev.send(OpEvent::Finished { label, errors, touched, undo, moved: moved_pairs, blocage });
+    let _ = ev.send(OpEvent::Finished(Box::new(Fini { label, errors, touched, undo, reste, sens, moved: moved_pairs, blocage, question: None })));
     bien
+}
+
+/// Ce qu'un retour en arrière (ou en avant) a donné.
+#[derive(Default)]
+struct Retour {
+    erreurs: Vec<String>,
+    touches: Vec<PathBuf>,
+    deplaces: Vec<(PathBuf, PathBuf)>,
+    /// De quoi refaire ce qui vient d'être défait.
+    inverse: Option<Undo>,
+    /// Ce qui n'a pas pu l'être, mais peut encore.
+    reste: Option<Undo>,
+    bloques: Vec<PathBuf>,
+    occupe: bool,
+}
+
+fn defaire(u: Undo, cancel: &AtomicBool, avancer: &dyn Fn(&Avance)) -> Retour {
+    let mut r = Retour::default();
+    let absents = |v: &[PathBuf]| -> Vec<PathBuf> { v.iter().filter(|p| p.symlink_metadata().is_err()).cloned().collect() };
+    match u {
+        Undo::Created(crees) => {
+            let la: Vec<PathBuf> = crees.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
+            let at = SystemTime::now();
+            if !la.is_empty() {
+                r.erreurs.extend(crate::corbeille::jeter(&la).err());
+            }
+            let partis = absents(&la);
+            let restent: Vec<PathBuf> = la.iter().filter(|p| p.symlink_metadata().is_ok()).cloned().collect();
+            r.inverse = (!partis.is_empty()).then_some(Undo::Trashed { paths: partis, at });
+            r.reste = (!restent.is_empty()).then(|| Undo::Created(restent.clone()));
+            (r.touches, r.bloques) = (la, restent);
+        }
+        Undo::Moved(paires) => {
+            // (après → avant ; déjà revenus : rien à faire)
+            let retour: Vec<(PathBuf, PathBuf)> = paires.into_iter().map(|(avant, apres)| (apres, avant)).filter(|(a, b)| a.symlink_metadata().is_ok() || b.symlink_metadata().is_err()).collect();
+            let lot = deplacer(&retour, cancel, avancer);
+            r.touches = lot.faits.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+            (r.erreurs, r.occupe, r.deplaces) = (lot.erreurs, lot.occupe, lot.faits.clone());
+            r.inverse = (!lot.faits.is_empty()).then_some(Undo::Moved(lot.faits));
+            r.bloques = lot.restes.iter().map(|p| p.0.clone()).collect();
+            r.reste = (!lot.restes.is_empty()).then(|| Undo::Moved(lot.restes.into_iter().map(|(a, b)| (b, a)).collect()));
+        }
+        Undo::Trashed { paths, at } => {
+            let avant = absents(&paths);
+            r.erreurs.extend(crate::corbeille::restaurer(&paths, at).err());
+            let restent = absents(&paths);
+            let revenus: Vec<PathBuf> = avant.into_iter().filter(|p| !restent.contains(p)).collect();
+            // (plus dans la Corbeille : inutile de proposer de recommencer)
+            let perdus = r.erreurs.first().is_some_and(|e| e == tr!("introuvable dans la corbeille"));
+            r.reste = (!r.erreurs.is_empty() && !perdus).then(|| Undo::Trashed { paths: if restent.is_empty() { paths.clone() } else { restent }, at });
+            r.inverse = (!revenus.is_empty()).then_some(Undo::Created(revenus));
+            r.touches = paths;
+        }
+        // De la dernière étape à la première ; la première qui coince arrête tout.
+        Undo::Suite(mut etapes) => {
+            let mut inverses = vec![];
+            while let Some(u) = etapes.pop() {
+                let x = defaire(u, cancel, avancer);
+                r.erreurs.extend(x.erreurs);
+                r.touches.extend(x.touches);
+                r.deplaces.extend(x.deplaces);
+                (r.bloques, r.occupe) = (x.bloques, x.occupe);
+                inverses.push(x.inverse);
+                if x.reste.is_some() {
+                    r.reste = Undo::suite(etapes.into_iter().map(Some).chain([x.reste]).collect());
+                    break;
+                }
+            }
+            r.inverse = Undo::suite(inverses);
+        }
+    }
+    r
+}
+
+#[derive(Default)]
+struct Fusion {
+    erreurs: Vec<String>,
+    touches: Vec<PathBuf>,
+    deplaces: Vec<(PathBuf, PathBuf)>,
+    undo: Option<Undo>,
+    restes: Vec<(PathBuf, PathBuf)>,
+    occupe: bool,
+}
+
+/// Copie ou déplace vers des places exactes. Un dossier se fusionne avec celui du même nom : seuls les
+/// fichiers en double sont remplacés (ou laissés, `garder`). L'ancien part à la Corbeille (Ctrl+Z le ramène) ; sans Corbeille (clé,
+/// réseau), il attend sous un autre nom que le nouveau soit arrivé en entier.
+fn fusionner(paires: Vec<(PathBuf, PathBuf)>, en_deplacant: bool, garder: bool, cancel: &AtomicBool, avancer: &dyn Fn(&Avance)) -> Fusion {
+    let mut r = Fusion::default();
+    let (mut neufs, mut vieux, mut fusionnes) = (vec![], vec![], vec![]);
+    let mut pile: Vec<(PathBuf, PathBuf)> = paires.into_iter().rev().collect();
+    while let Some((s, d)) = pile.pop() {
+        if dedans(&d, &s) || dedans(&s, &d) {
+            r.erreurs.push(tr!("{name} : impossible de copier un dossier dans lui-même", name = name_of(&s)));
+            continue;
+        }
+        let dossier = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+        match d.symlink_metadata() {
+            Err(_) => neufs.push((s, d)),
+            Ok(_) if dossier(&s) && dossier(&d) => {
+                match std::fs::read_dir(&s) {
+                    Ok(rd) => pile.extend(rd.flatten().map(|e| (e.path(), d.join(e.file_name())))),
+                    Err(e) => r.erreurs.push(tr!("{name} : {e}", name = name_of(&s), e = raison(&e))),
+                }
+                fusionnes.push(s);
+            }
+            Ok(_) if garder => {}
+            // (un fichier ne prend pas la place d'un dossier entier, ni l'inverse)
+            Ok(_) if dossier(&s) != dossier(&d) => {
+                let libre = nom_libre(d.parent().unwrap_or(&d), &name_of(&d), dossier(&s), &|_| false);
+                neufs.push((s, libre));
+            }
+            Ok(m) => {
+                vieux.push((d.clone(), m.len()));
+                neufs.push((s, d));
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return r;
+    }
+    // Les anciens laissent la place.
+    let at = SystemTime::now();
+    let (mut jetes, mut a_part): (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) = (vec![], vec![]);
+    if crate::corbeille::possible(&vieux) {
+        let v: Vec<PathBuf> = vieux.into_iter().map(|v| v.0).collect();
+        if !v.is_empty() {
+            r.erreurs.extend(crate::corbeille::jeter(&v).err());
+        }
+        jetes = v.into_iter().filter(|p| p.symlink_metadata().is_err()).collect();
+    } else {
+        for (d, _) in vieux {
+            let ailleurs = nom_libre(d.parent().unwrap_or(&d), &format!("{}.remplacé", name_of(&d)), true, &|_| false);
+            match renommer(&d, &ailleurs) {
+                Ok(()) => a_part.push((d, ailleurs)),
+                Err(e) => {
+                    r.occupe |= crate::bloque::est_occupe(&e);
+                    r.erreurs.push(tr!("{name} : {e}", name = name_of(&d), e = raison(&e)));
+                }
+            }
+        }
+    }
+    let (libres, prises): (Vec<_>, Vec<_>) = neufs.into_iter().partition(|(_, d)| d.symlink_metadata().is_err());
+    r.restes = prises;
+    let neuf = if en_deplacant {
+        let lot = deplacer(&libres, cancel, avancer);
+        r.erreurs.extend(lot.erreurs);
+        r.occupe |= lot.occupe;
+        r.restes.extend(lot.restes);
+        // (dossiers fusionnés : vides maintenant, sauf ce qui a été refusé)
+        for d in fusionnes.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+        r.touches.extend(lot.faits.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).chain(fusionnes));
+        r.deplaces = lot.faits.clone();
+        (!lot.faits.is_empty()).then_some(Undo::Moved(lot.faits))
+    } else {
+        let elems: Vec<Element> = libres.into_iter().map(|(src, dst)| Element { src, dst }).collect();
+        let b = copie::lancer(&elems, Mode::Copier, cancel, avancer);
+        if b.annule {
+            r.erreurs.push(tr!("Annulé").into());
+        }
+        dire(&b, &mut r.erreurs);
+        for x in b.refus.iter().filter(|x| crate::bloque::est_occupe(&x.err)) {
+            r.occupe = true;
+            r.restes.push((x.src.clone(), x.dst.clone()));
+        }
+        let crees: Vec<PathBuf> = b.faits.iter().map(|&i| elems[i].dst.clone()).collect();
+        r.touches.extend(crees.iter().cloned());
+        (!crees.is_empty()).then_some(Undo::Created(crees))
+    };
+    // Le nouveau n'est pas arrivé : l'ancien reprend sa place.
+    let manquants: Vec<PathBuf> = jetes.iter().filter(|p| p.symlink_metadata().is_err()).cloned().collect();
+    if !manquants.is_empty() {
+        r.erreurs.extend(crate::corbeille::restaurer(&manquants, at).err());
+        jetes.retain(|p| !manquants.contains(p));
+    }
+    for (d, ailleurs) in a_part {
+        if d.symlink_metadata().is_err() {
+            let _ = renommer(&ailleurs, &d);
+        } else {
+            // (toujours un fichier, ou une jonction : jamais un dossier plein)
+            let _ = std::fs::remove_file(&ailleurs).or_else(|_| std::fs::remove_dir(&ailleurs));
+        }
+    }
+    r.undo = Undo::suite(vec![(!jetes.is_empty()).then_some(Undo::Trashed { paths: jetes, at }), neuf]);
+    r
 }
 
 /// Erreurs d'une copie, une ligne par fichier refusé.

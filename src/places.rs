@@ -9,17 +9,18 @@ use socle::icons::Icon;
 use socle::tr;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct QuickItem {
     pub name: String,
     pub path: PathBuf,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct PinGroup {
     pub name: String,
     pub paths: Vec<PathBuf>,
-    #[serde(default)]
     pub collapsed: bool,
 }
 
@@ -485,7 +486,13 @@ impl App {
                     for d in self.drives.clone() {
                         // maquette A : nom, barre fine (rouge au-delà de 90 %) et espace libre
                         // alignés sur le texte, 54 par disque
-                        let r = self.side_item(ui, Icon::Drive, &d.label, &d.root, None, &mut acts, |_, _, _| {});
+                        let racine = d.root.clone();
+                        let r = self.side_item(ui, Icon::Drive, &d.label, &d.root, None, &mut acts, |_, ui, acts| {
+                            if crate::winx::ejectable(&racine) && ui.button(tr!("Éjecter")).clicked() {
+                                acts.push(Action::Ejecter(racine.clone()));
+                                ui.close();
+                            }
+                        });
                         let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::hover());
                         let x = r.rect.left() + 40.0;

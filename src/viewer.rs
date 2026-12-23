@@ -50,6 +50,7 @@ pub enum Lancement {
     Viewer(Vec<PathBuf>),
     Windows(PathBuf),
     OuvrirAvec(PathBuf),
+    Ejecter(PathBuf),
 }
 
 /// Une cible de conversion (`--convert <ext>`).

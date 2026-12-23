@@ -20,18 +20,26 @@ pub fn jeter(chemins: &[PathBuf]) -> Result<(), String> {
     })
 }
 
-/// Remet à leur place les éléments jetés depuis `depuis`.
+/// Tout cela tient-il dans la Corbeille ? Non : disque sans Corbeille (clé, réseau), trop gros…
+pub fn possible(elements: &[(PathBuf, u64)]) -> bool {
+    // (essais : un chemin qui dit « sans-corbeille » tient lieu de clé USB)
+    if cfg!(test) {
+        return !elements.iter().any(|e| e.0.to_string_lossy().contains("sans-corbeille"));
+    }
+    crate::doublons::corbeille_possible(elements.iter().map(|(p, t)| (p.as_path(), *t))).is_ok()
+}
+
+/// Remet à leur place les éléments jetés à partir de `depuis`.
 pub fn restaurer(chemins: &[PathBuf], depuis: SystemTime) -> Result<(), String> {
     #[cfg(test)]
     return fausse::restaurer(chemins, depuis);
     #[cfg(not(test))]
     {
-        let depuis = depuis.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - 5;
-        let voulus: Vec<_> = trash::os_limited::list()
-            .map_err(|e| raison(&e))?
-            .into_iter()
-            .filter(|it| it.time_deleted >= depuis && chemins.contains(&it.original_parent.join(&it.name)))
-            .collect();
+        let depuis = depuis.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let mut voulus: Vec<_> = trash::os_limited::list().map_err(|e| raison(&e))?.into_iter().filter(|it| it.time_deleted >= depuis && chemins.contains(&it.original_parent.join(&it.name))).collect();
+        // (le même nom jeté plusieurs fois depuis : la version de ce moment-là, donc la première)
+        voulus.sort_by(|a, b| (&a.original_parent, &a.name, a.time_deleted).cmp(&(&b.original_parent, &b.name, b.time_deleted)));
+        voulus.dedup_by(|a, b| (&a.original_parent, &a.name) == (&b.original_parent, &b.name));
         if voulus.is_empty() {
             return Err(tr!("introuvable dans la corbeille").into());
         }
@@ -100,8 +108,8 @@ mod fausse {
 
     pub fn restaurer(chemins: &[PathBuf], depuis: SystemTime) -> Result<(), String> {
         let mut j = JETES.lock().unwrap();
-        let depuis = depuis - std::time::Duration::from_secs(5);
-        let voulus: Vec<usize> = (0..j.len()).filter(|&i| j[i].2 >= depuis && j[i].1.exists() && chemins.contains(&j[i].0)).collect();
+        let la = |i: usize| j[i].2 >= depuis && j[i].1.exists();
+        let voulus: Vec<usize> = (0..j.len()).filter(|&i| la(i) && chemins.contains(&j[i].0) && !(0..i).any(|k| la(k) && j[k].0 == j[i].0)).collect();
         if voulus.is_empty() {
             return Err(tr!("introuvable dans la corbeille").into());
         }

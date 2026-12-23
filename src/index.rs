@@ -7,8 +7,10 @@
 //!   des centaines de milliers de fichiers ;
 //! - sauvegardé sur disque : disponible dès le lancement, puis rafraîchi en arrière-plan.
 //! Everything lit le journal NTFS en direct, mais il faut un service administrateur ; ici l'index
-//! est reconstruit au démarrage puis toutes les 6 heures (les « Récents » en direct couvrent le reste).
+//! est relu en priorité basse quand il a 6 heures, ou 10 minutes si « Aller à » ou « Récents » s'en
+//! servent (les « Récents » en direct couvrent le reste).
 use crate::filtre::Filtre;
+use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -18,6 +20,8 @@ const NONE: u32 = u32::MAX;
 const RESCAN: Duration = Duration::from_secs(6 * 3600);
 /// L'index n'est réécrit sur le disque que si la liste des noms a changé, ou au plus une fois par
 /// jour pour rafraîchir les dates.
+/// L'index sert et il est plus vieux que ça : relu sans attendre.
+const UTILE: Duration = Duration::from_secs(10 * 60);
 const REWRITE_DATES: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Copy)]
@@ -357,6 +361,9 @@ impl Data {
 pub struct Index {
     pub data: Arc<RwLock<Data>>,
     pub scanning: Arc<std::sync::atomic::AtomicBool>,
+    /// Réveille le fil ; quand la dernière copie de `Index` disparaît (réglage coupé), il s'arrête et
+    /// rend la mémoire.
+    pub reveil: crossbeam_channel::Sender<()>,
 }
 
 fn index_file() -> Option<PathBuf> {
@@ -365,16 +372,24 @@ fn index_file() -> Option<PathBuf> {
 }
 
 impl Index {
-    /// Charge l'index sauvegardé puis le reconstruit en arrière-plan (et toutes les 6 h).
+    /// On va s'en servir (« Aller à », Récents) : relu s'il date un peu.
+    pub fn demander(&self) {
+        let _ = self.reveil.try_send(());
+    }
+
+    /// Charge l'index sauvegardé ; relit les disques quand il a 6 h (ou `UTILE` si on s'en sert), en
+    /// priorité basse : un jeu ou une copie passent devant.
     pub fn start(ctx: &egui::Context) -> Index {
         let data = Arc::new(RwLock::new(Data::default()));
         let scanning = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (d2, s2, ctx) = (data.clone(), scanning.clone(), ctx.clone());
+        let (reveil, rx) = crossbeam_channel::bounded(1);
         std::thread::Builder::new()
             .name("index".into())
             .spawn(move || {
                 if let Some(f) = index_file() {
-                    if let Some(d) = Data::load(&f) {
+                    if let Some(mut d) = Data::load(&f) {
+                        d.built = std::fs::metadata(f.with_extension("lu")).and_then(|m| m.modified()).ok().max(d.built);
                         if let Ok(mut w) = d2.write() {
                             *w = d;
                         }
@@ -382,11 +397,24 @@ impl Index {
                     }
                 }
                 loop {
+                    // Attendre son heure (ou qu'on en ait besoin).
+                    loop {
+                        let age = d2.read().ok().and_then(|d| d.built).and_then(|t| t.elapsed().ok()).unwrap_or(RESCAN);
+                        match rx.recv_timeout(RESCAN.saturating_sub(age)) {
+                            Err(RecvTimeoutError::Disconnected) => return,
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Ok(()) if age >= UTILE => break,
+                            Ok(()) => {}
+                        }
+                    }
                     s2.store(true, std::sync::atomic::Ordering::Relaxed);
                     // Réserve à la taille de l'index précédent : pas de réallocations en cours de route.
                     let (hint_nodes, hint_text, old_sig) =
                         d2.read().map(|d| (d.nodes.len(), d.lower.len(), d.names_signature())).unwrap_or((0, 0, 0));
-                    let fresh = scan_all(hint_nodes, hint_text);
+                    priorite(true);
+                    let fresh = scan_all(hint_nodes, hint_text, &|| matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+                    priorite(false);
+                    let Some(fresh) = fresh else { return }; // (coupé entre-temps)
                     if let Some(f) = index_file() {
                         if let Some(dir) = f.parent() {
                             let _ = std::fs::create_dir_all(dir);
@@ -395,17 +423,18 @@ impl Index {
                         if fresh.names_signature() != old_sig || age.map(|a| a > REWRITE_DATES).unwrap_or(true) {
                             let _ = fresh.save(&f);
                         }
+                        // (date de la lecture, même quand rien n'a changé et que l'index n'est pas réécrit)
+                        let _ = std::fs::write(f.with_extension("lu"), b"");
                     }
                     if let Ok(mut w) = d2.write() {
                         *w = fresh;
                     }
                     s2.store(false, std::sync::atomic::Ordering::Relaxed);
                     ctx.request_repaint();
-                    std::thread::sleep(RESCAN);
                 }
             })
             .ok();
-        Index { data, scanning }
+        Index { data, scanning, reveil }
     }
 }
 
@@ -415,8 +444,7 @@ pub fn fixed_roots() -> Vec<PathBuf> {
 }
 
 /// Parcourt tous les disques fixes.
-fn scan_all(hint_nodes: usize, hint_text: usize) -> Data {
-    let t0 = Instant::now();
+fn scan_all(hint_nodes: usize, hint_text: usize, arret: &dyn Fn() -> bool) -> Option<Data> {
     let mut d = Data::default();
     d.nodes.reserve(hint_nodes + hint_nodes / 50);
     d.lower.reserve(hint_text + hint_text / 50);
@@ -428,6 +456,9 @@ fn scan_all(hint_nodes: usize, hint_text: usize) -> Data {
         let root = d.push(&label, true, NONE, 0, INCONNUE);
         let mut stack: Vec<(PathBuf, u32)> = vec![(drive.root.clone(), root)];
         while let Some((dir, id)) = stack.pop() {
+            if arret() {
+                return None;
+            }
             for (name, is_dir, mtime, taille) in list_names(&dir) {
                 // Système, corbeilles, git et builds : pas indexés (voir fsx::is_system_dir / is_build_dir).
                 if is_dir && { let low = name.to_lowercase(); crate::fsx::is_system_dir(&low) || crate::fsx::is_build_dir(&low) } {
@@ -445,9 +476,14 @@ fn scan_all(hint_nodes: usize, hint_text: usize) -> Data {
         }
     }
     d.built = Some(SystemTime::now());
-    let _ = t0;
     d.shrink();
-    d
+    Some(d)
+}
+
+/// Processeur et disque en arrière-plan pour ce fil, le temps de lire les disques.
+fn priorite(basse: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+    unsafe { SetThreadPriority(GetCurrentThread(), if basse { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END }) };
 }
 
 /// Chemin avec sa vraie casse (lue sur le disque) ; sinon tel quel.
@@ -526,7 +562,7 @@ pub fn roundtrip(d: &Data, file: &Path) -> Option<Data> {
 #[cfg(test)]
 pub fn full_scan_for_test() -> (Data, Duration) {
     let t0 = Instant::now();
-    let d = scan_all(0, 0);
+    let d = scan_all(0, 0, &|| false).unwrap();
     let t = t0.elapsed();
     (d, t)
 }

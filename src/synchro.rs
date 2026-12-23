@@ -422,6 +422,21 @@ pub struct Device {
     pub connected: bool,
 }
 
+/// Tous les dossiers qui contiennent ces chemins relatifs (« a/b/c » → « a/b », « a »).
+pub fn dossiers_de(chemins: &HashSet<String>) -> HashSet<String> {
+    let mut d = HashSet::new();
+    for c in chemins {
+        let mut c = c.as_str();
+        while let Some((parent, _)) = c.rsplit_once('/') {
+            if !d.insert(parent.to_string()) {
+                break; // (ses parents y sont déjà)
+            }
+            c = parent;
+        }
+    }
+    d
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Folder {
     pub id: String,
@@ -436,6 +451,8 @@ pub struct Folder {
     pub error: String,
     /// Chemins relatifs (minuscules, « / ») encore à recevoir ou à envoyer.
     pub busy: HashSet<String>,
+    /// Dossiers qui en contiennent (même forme) : une question par ligne affichée, sans tout relire.
+    pub busy_dossiers: HashSet<String>,
     /// Motifs d'exclusion (`.stignore`).
     pub ignores: Vec<String>,
 }
@@ -537,6 +554,7 @@ pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
             need_files: db["needFiles"].as_u64().unwrap_or(0),
             need_bytes: db["needBytes"].as_u64().unwrap_or(0),
             error: db["error"].as_str().unwrap_or("").to_string(),
+            busy_dossiers: dossiers_de(&busy),
             busy,
             ignores,
             id,
@@ -980,6 +998,7 @@ impl Invite {
 
 /// Invitation ouverte, gardée dans les réglages pour accepter celui qui l'utilise.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
 pub struct OpenInvite {
     pub folder: String,
     pub label: String,

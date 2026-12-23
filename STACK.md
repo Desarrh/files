@@ -1,7 +1,7 @@
 # Explorateur — stack technique (document de référence)
 
 Doc de référence du projet. La présentation publique (en anglais, avec les performances) est dans [README.md](README.md).
-Tout ce qui suit est relevé dans le code de `main` (version 0.21.0). Rapports de relecture (EGM) dans `egm/`,
+Tout ce qui suit est relevé dans le code de `main` (version 0.22.0). Rapports de relecture (EGM) dans `egm/`,
 hors dépôt.
 
 ## 1. But et direction
@@ -37,7 +37,7 @@ hors dépôt.
 | Fenêtre / entrées | `winit` 0.30.13 + `egui-winit` 0.37.0 (features `clipboard`, `links`), boucle d'événements écrite à la main (pas d'eframe : eframe impose un contexte GPU, et il faut garder la main sur le moment où l'on redessine pour rester à 0 % au repos) |
 | Rendu | CPU : `hdrshot-egui-backend` 0.2.0 (rastériseur egui logiciel, cache par tuiles de 64 px, crate `egui_software_backend`) + `softbuffer` 0.4.8 (présentation GDI). Ordre des pixels `Bgra`. Pourquoi : un contexte OpenGL/DirectX coûte ~150 Mo de mémoire pilote à lui seul. Repli si la crate tierce casse : la forker (petite, sans dépendance lourde), ou revenir à `egui_glow` en acceptant ~150 Mo de plus |
 | Fichiers | `notify` 8.2.2 (suivi live), `trash` 5.4.0 (corbeille + restauration), `open` 5.4.5, `zip` 9.7.3 (deflate), `ignore` 0.4.34 (parcours ripgrep, `.gitignore`), `rayon` 1.12.0, `memchr` 2.8.3 |
-| Socle commun | [`socle`](https://github.com/Desarrh/socle) v0.2.1 (tag git ; pour développer le socle en même temps, renommer `.cargo/config.toml.off` en `config.toml`, qui le remplace par `../socle` — fichier ignoré par git), features `ui images img-svg img-wic settings crash instance update testmode habillage` : thème, icônes vectorielles, composants (champ avec autocomplétion, palette Ctrl+K, aide F1, contrôle segmenté), recherche floue, raccourcis (`keys`), miniatures + cache disque, réglages, journal de plantage, instance unique, mise à jour |
+| Socle commun | [`socle`](https://github.com/Desarrh/socle) v0.8.0 (tag git ; pour développer le socle en même temps, renommer `.cargo/config.toml.off` en `config.toml`, qui le remplace par `../socle` — fichier ignoré par git), features `ui images img-svg img-wic settings crash instance update testmode habillage` : thème, icônes vectorielles, composants (champ avec autocomplétion, palette Ctrl+K, aide F1, contrôle segmenté), recherche floue, raccourcis (`keys`), miniatures + cache disque, réglages, journal de plantage, instance unique, mise à jour |
 | Images | décodeurs du socle (`socle::images` : png, jpeg, gif, webp, bmp, ico, tiff, qoi, tga, dds (BC1-3), hdr, psd/psb, svg, aperçus RAW, + tout ce que WIC sait lire : HEIC, AVIF…) ; pas d'EXR ni de JXL (features `img-exr` / `img-jxl` du socle non activées) ; `image` 0.25.10 reste pour l'icône de fenêtre et les tests |
 | Divers | `crossbeam-channel` 0.5.17, `serde`/`serde_json` 1, `chrono` 0.4.45, `dirs` 7.0.0, `regex` 1.13.2, `bytemuck` 1 |
 | API Windows | `windows-sys` 0.61.2 (FindFirstFileExW, GetDiskFreeSpaceExW, presse-papiers CF_HDROP, registre, ShellExecuteExW « properties », GetAsyncKeyState) et `windows` 0.62, comme le socle (IShellItemImageFactory pour les miniatures, IContextMenu/2/3 + SetWindowSubclass pour le menu natif, GDI) |
@@ -364,9 +364,9 @@ renommage qui présélectionne le nom sans extension), lignes dessinées au `pai
 
 **Raccourcis** (liste complète avec F1 dans l'app) : Ctrl+T/W onglets, Ctrl+Tab, Ctrl+L chemin, Ctrl+F
 filtre, **Ctrl+K palette de commandes**, Ctrl+P aller à (dossiers et fichiers), Alt+←/→, Retour arrière (parent), Entrée ouvrir, F2 renommer (lot si plusieurs),
-Suppr / Maj+Suppr, Ctrl+C/X/V, Ctrl+Maj+C chemin, Ctrl+Maj+N dossier, Ctrl+A, Ctrl+H cachés,
+Suppr / Maj+Suppr, Ctrl+C/X/V, Ctrl+Maj+C chemin, Ctrl+Maj+N dossier, Ctrl+A, Ctrl+Maj+A inverser la sélection, Ctrl+H cachés,
 Ctrl+1/2/3 (et Ctrl+Maj+L / G / M) liste/grille/carte de l'espace, Ctrl+Maj+D Bureau/Dev, F3 double volet, F6 / Maj+F6 vers
-l'autre volet, Ctrl+Z annuler, Espace plein écran, F5, Maj+clic droit menu Windows, clic molette = nouvel
+l'autre volet, Ctrl+Z annuler, Ctrl+Y (ou Ctrl+Maj+Z) rétablir, Espace plein écran, F5, Maj+clic droit menu Windows, clic molette = nouvel
 onglet, lettres = aller au fichier ; aussi Ctrl+Maj+Tab (onglet précédent), Alt+↑ (parent), boutons
 précédent / suivant de la souris, Début / Fin / Pg.préc / Pg.suiv (Maj : étendre la sélection), Échap (vide le
 filtre, puis la sélection), Entrée dans le filtre (ouvre le 1er résultat), Ctrl+Entrée (commit en vue Dev ;
@@ -605,7 +605,8 @@ ce qui concerne l'explorateur.
 ## 8. Limites connues / dette technique
 
 - Windows uniquement.
-- Index global non live (reconstruit au lancement puis toutes les 6 h, réécrit sur le disque seulement si la
+- Index global non live (relu en priorité basse quand il a 6 h, ou 10 min si « Aller à » ou « Récents » s'en
+  servent ; date dans `index.lu` ; réécrit sur le disque seulement si la
   liste des noms a changé ou une fois par jour) ; les « Récents » en direct couvrent l'intervalle. ~160 Mo de RAM
   juste après le premier scan (désactivable). Pendant un rescan, l'ancien et le nouvel index coexistent.
 - Moteur de rendu CPU issu d'une petite crate tierce (`hdrshot-egui-backend`) : risque de bugs d'affichage.
@@ -617,8 +618,8 @@ ce qui concerne l'explorateur.
 - Limites fixes : recherche récursive 20 000 résultats ; annulation 100 étapes ; Entrée ouvre 16 éléments au
   plus ; flux d'activité 300 entrées (répétitions d'un même fichier fusionnées sur 4 s) ; 40 passes gardées, 500
   fichiers listés par passe dépliée ; diff coupé à 20 000 lignes ; « +N » des non suivis : 200 premiers fichiers
-  de moins de 2 Mo ; historique des visites 2 000 dossiers (les 500 plus anciens oubliés) ; 700 textures de
-  miniatures ; cache des tailles vidé au-delà de 300 000 dossiers ; carte de l'espace : éléments < 0,2 %
+  de moins de 2 Mo ; historique des visites 2 000 dossiers (les 500 plus anciens oubliés) ; 128 Mo de
+  miniatures en mémoire (les moins récentes partent) ; au-delà de 200 changements d'un coup, un dossier est relu en entier ; cache des tailles vidé au-delà de 300 000 dossiers ; carte de l'espace : éléments < 0,2 %
   regroupés, 150 enfants au plus par dossier ; icônes Windows par fichier : 1 500 au plus.
 - Comportements : un dépôt de fichiers venant d'une autre app suit la règle de Windows (le disque compte, pas
   ce que l'appli source autorise : winit ne transmet pas l'effet demandé, et le curseur de l'appli source
@@ -635,7 +636,7 @@ ce qui concerne l'explorateur.
 - Rafales d'agent : seulement dans un dépôt git, **en vue Dev** (c'est là que le dépôt est surveillé en entier et
   que l'instantané de base est pris), et pas pendant « Pause » ; les instantanés écrivent des objets git non
   référencés dans `.git/objects` (jusqu'à 5 000 fichiers / 256 Mo pour la base ; retirés par `git gc --prune=now`, sinon par `git gc` au bout de
-  2 semaines) ; fichiers > 64 Mo ni copiés ni
+  2 semaines) ; les 40 dernières passes sont écrites dans `passes.json` (cache), communes aux fenêtres ; fichiers > 64 Mo ni copiés ni
   restaurés ; une passe ouverte avant le premier instantané du dépôt n'a pas de diff.
 - Récents : sans la recherche globale, pas de récents ; dates de l'index rafraîchies toutes les 6 h, le
   direct ne voit que ce qui change depuis le lancement ; un dépassement du tampon de ReadDirectoryChangesW

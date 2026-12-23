@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "explorateur"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "arboard",
  "argon2",
@@ -2631,6 +2631,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2802,8 +2812,8 @@ dependencies = [
 
 [[package]]
 name = "socle"
-version = "0.7.5"
-source = "git+https://github.com/Desarrh/socle?tag=v0.7.5#4aee291fa65d491abfdaf8c413a7bb1d216b58d2"
+version = "0.8.0"
+source = "git+https://github.com/Desarrh/socle?tag=v0.8.0#bfe57b5b245b7566b27d60a1159ec45945faab15"
 dependencies = [
  "egui",
  "image",
@@ -2811,6 +2821,7 @@ dependencies = [
  "qoi",
  "resvg",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha2",
  "windows",

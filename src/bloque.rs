@@ -9,8 +9,8 @@ pub struct Blocage {
     pub programmes: Vec<String>,
     /// Ce qu'il reste à faire.
     pub reprise: crate::ops::Op,
-    /// Annulation (Ctrl+Z) arrêtée : ce qui revient dans la pile si on laisse tomber.
-    pub annuler: Option<crate::ops::Undo>,
+    /// Ctrl+Z ou Ctrl+Y arrêté : ce qui revient dans sa pile si on laisse tomber.
+    pub annuler: Option<(crate::ops::Undo, crate::ops::Sens)>,
 }
 
 /// L'erreur dit-elle que le fichier est utilisé par un autre programme ?
@@ -94,8 +94,8 @@ mod tests {
         let ops = Ops::new(&egui::Context::default());
         ops.submit(op);
         loop {
-            if let OpEvent::Finished { errors, blocage, .. } = ops.rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
-                return (errors, blocage);
+            if let OpEvent::Finished(f) = ops.rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
+                return (f.errors, f.blocage);
             }
         }
     }

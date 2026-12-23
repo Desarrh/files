@@ -24,6 +24,8 @@ impl App {
             c("corbeille", tr!("Mettre à la corbeille"), tr!("Fichier"), "Suppr", Icon::Trash).enabled(sel),
             c("supprimer", tr!("Supprimer définitivement"), tr!("Fichier"), "Maj+Suppr", Icon::Trash).enabled(sel),
             c("annuler", tr!("Annuler la dernière opération"), tr!("Fichier"), "Ctrl+Z", Icon::Undo).enabled(!self.undo.is_empty()),
+            c("retablir", tr!("Rétablir"), tr!("Fichier"), "Ctrl+Y", Icon::Refresh).enabled(!self.refaire.is_empty()),
+            c("inverser", tr!("Inverser la sélection"), tr!("Fichier"), "Ctrl+Maj+A", Icon::Check),
             c("tout", tr!("Tout sélectionner"), tr!("Fichier"), "Ctrl+A", Icon::Check),
             c("zip", tr!("Compresser la sélection en .zip"), tr!("Fichier"), "", Icon::Archive).enabled(sel),
             c("proprietes", tr!("Propriétés Windows"), tr!("Fichier"), "", Icon::Info),
@@ -46,6 +48,7 @@ impl App {
             // Vue
             c("liste", tr!("Liste détaillée"), tr!("Vue"), "Ctrl+1", Icon::ListView),
             c("grille", tr!("Grille / miniatures"), tr!("Vue"), "Ctrl+2", Icon::Grid),
+            c("vue-partout", tr!("Cette vue pour tous les dossiers"), tr!("Vue"), "", Icon::Grid).enabled(self.s.vue_par_dossier),
             c("carte", tr!("Carte de l’espace"), tr!("Vue"), "Ctrl+3", Icon::Chart),
             c("doublons", tr!("Doublons…"), tr!("Outils"), "", Icon::Copy).enabled(!crate::recents::is_recents(&self.tab().path)),
             c("double-volet", tr!("Double volet"), tr!("Vue"), "F3", Icon::Panel),
@@ -65,9 +68,9 @@ impl App {
             c("synchro", if self.s.sync { tr!("Couper la synchro") } else { tr!("Activer la synchro") }, tr!("Synchro"), "", Icon::Refresh),
             c("synchro-dossier", tr!("Synchroniser ce dossier"), tr!("Synchro"), "", Icon::Refresh).enabled(self.s.sync),
             c("synchro-rejoindre", tr!("Rejoindre un dossier"), tr!("Synchro"), "", Icon::Download).enabled(self.s.sync),
-            c("envoyer-lien", tr!("Envoyer la sélection par lien"), tr!("Partage"), "", Icon::Link).enabled(!self.tab().selection().is_empty()),
+            c("envoyer-lien", tr!("Envoyer la sélection par lien"), tr!("Partage"), "", Icon::Link).enabled(sel),
             c("mes-liens", tr!("Mes liens d’envoi"), tr!("Partage"), "", Icon::Link),
-            c("tel-envoyer", tr!("Envoyer la sélection vers le téléphone"), tr!("Partage"), "", Icon::Upload).enabled(!self.tab().selection().is_empty()),
+            c("tel-envoyer", tr!("Envoyer la sélection vers le téléphone"), tr!("Partage"), "", Icon::Upload).enabled(sel),
             c("tel-recevoir", tr!("Recevoir des fichiers du téléphone ici"), tr!("Partage"), "", Icon::Download).enabled(!crate::recents::is_recents(&self.tab().path)),
             c("maj", tr!("Vérifier les mises à jour"), tr!("Outils"), "", Icon::Download),
             c("aide", tr!("Raccourcis clavier"), tr!("Outils"), "F1", Icon::Keyboard),
@@ -116,6 +119,12 @@ impl App {
             "corbeille" => Action::Trash,
             "supprimer" => Action::AskDelete,
             "annuler" => Action::Undo,
+            "retablir" => Action::Redo,
+            "inverser" => Action::InvertSel,
+            "vue-partout" => {
+                self.vue_partout();
+                return;
+            }
             "tout" => Action::SelectAll,
             "zip" => Action::Zip(sel),
             "proprietes" => Action::Properties(sel.into_iter().next().unwrap_or(cur)),
@@ -142,11 +151,11 @@ impl App {
             "rouvrir-onglet" => Action::ReopenTab,
             "onglet-suivant" => Action::ActivateTab((self.active + 1) % self.tabs.len()),
             "liste" => {
-                (self.s.grid, self.s.space_map) = (false, false);
+                self.choisir_vue(false);
                 return;
             }
             "grille" => {
-                (self.s.grid, self.s.space_map) = (true, false);
+                self.choisir_vue(true);
                 return;
             }
             "carte" => {

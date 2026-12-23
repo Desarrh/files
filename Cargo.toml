@@ -1,6 +1,6 @@
 [package]
 name = "explorateur"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Fast, lightweight file explorer for Windows with live updates"
@@ -30,13 +30,13 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 notify = "8.2.2"
 open = "5.4.5"
 trash = "5.4.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Ole", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_RestartManager"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Ole", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Com", "Win32_System_Pipes", "Win32_System_RestartManager"] }
 # Miniatures Windows (vidéos, PDF, Office…) via IShellItemImageFactory
 windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Controls", "Win32_Foundation", "Win32_System_SystemServices", "Security_Credentials", "Security_Cryptography", "Storage_Streams", "Foundation"] }
 # Objets COM écrits en Rust (`#[implement]`) : fenêtre inscrite auprès du Shell (src/shellwin.rs)
 windows-core = "0.62.2"
 # Socle commun des applis (thème, icônes, composants, images, réglages, instance, mise à jour)
-socle = { git = "https://github.com/Desarrh/socle", tag = "v0.7.5", default-features = false, features = ["ui", "images", "img-svg", "img-wic", "settings", "crash", "instance", "update", "testmode", "habillage"] }
+socle = { git = "https://github.com/Desarrh/socle", tag = "v0.8.0", default-features = false, features = ["ui", "images", "img-svg", "img-wic", "settings", "crash", "instance", "update", "testmode", "habillage"] }
 regex = "1.13.2"
 zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
 rayon = "1.12.0"

@@ -129,6 +129,13 @@ pub struct Lot {
     pub retirer: Vec<(PathBuf, Sig)>,
 }
 
+impl Lot {
+    /// (chemin, taille) des copies à jeter.
+    pub fn a_jeter(&self) -> impl Iterator<Item = (&Path, u64)> {
+        self.retirer.iter().map(|(p, s)| (p.as_path(), s.taille))
+    }
+}
+
 /// Avancement, lu par l'interface.
 #[derive(Default)]
 pub struct Progres {
@@ -508,7 +515,7 @@ fn identiques(a: &mut File, b: &mut File, stop: &AtomicBool) -> std::io::Result<
 /// La Corbeille peut-elle recevoir ces fichiers ? Sinon Windows effacerait pour de bon : disque
 /// réseau ou amovible, Corbeille coupée, trop petite (il viderait aussi d'anciens fichiers pour
 /// faire de la place), chemin trop long. Lecture seule.
-pub fn corbeille_possible(lots: &[Lot]) -> Result<(), String> {
+pub fn corbeille_possible<'a>(elements: impl Iterator<Item = (&'a Path, u64)>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
     use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
@@ -520,7 +527,7 @@ pub fn corbeille_possible(lots: &[Lot]) -> Result<(), String> {
         return Err(tr!("La Corbeille est désactivée sur ce PC : rien n’a été supprimé.").into());
     }
     let mut par_disque: HashMap<Vec<u16>, u64> = HashMap::new();
-    for (p, s) in lots.iter().flat_map(|l| &l.retirer) {
+    for (p, taille) in elements {
         let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
         if w.len() > 250 {
             return Err(tr!("Chemin trop long pour la Corbeille : {chemin}", chemin = p.display()));
@@ -529,7 +536,7 @@ pub fn corbeille_possible(lots: &[Lot]) -> Result<(), String> {
         if unsafe { GetVolumePathNameW(w.as_ptr(), v.as_mut_ptr(), v.len() as u32) } == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        *par_disque.entry(v).or_default() += s.taille;
+        *par_disque.entry(v).or_default() += taille;
     }
     for (v, octets) in par_disque {
         let texte = |w: &[u16]| String::from_utf16_lossy(w.split(|&c| c == 0).next().unwrap_or_default());
@@ -758,9 +765,9 @@ mod tests {
         let d = dossier("capacite");
         let lot = |nom: &str, taille| [Lot { garder: vec![], retirer: vec![(d.join(nom), Sig { taille, modifie: 0, volume: 0, id: 0 })] }];
         // (lecture seule : réglages de la Corbeille du disque du projet)
-        corbeille_possible(&lot("x", 1)).unwrap();
-        assert!(corbeille_possible(&lot("x", 1 << 50)).is_err());
-        assert!(corbeille_possible(&lot(&"x".repeat(240), 1)).is_err());
+        corbeille_possible(lot("x", 1).iter().flat_map(Lot::a_jeter)).unwrap();
+        assert!(corbeille_possible(lot("x", 1 << 50).iter().flat_map(Lot::a_jeter)).is_err());
+        assert!(corbeille_possible(lot(&"x".repeat(240), 1).iter().flat_map(Lot::a_jeter)).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -774,10 +781,10 @@ mod tests {
         g[0].garder(&Garder::Ancien);
         let lots = [g[0].lot().unwrap()];
         let jete = lots[0].retirer[0].0.clone();
-        corbeille_possible(&lots).unwrap();
+        corbeille_possible(lots.iter().flat_map(Lot::a_jeter)).unwrap();
         let b = supprimer(&lots, &AtomicBool::new(false), &|_, _, _| {}, &crate::corbeille::jeter);
         assert_eq!((b.jetes.clone(), b.gardes, b.erreurs), (vec![jete.clone()], 0, vec![]));
-        crate::corbeille::restaurer(std::slice::from_ref(&jete), std::time::SystemTime::now()).unwrap();
+        crate::corbeille::restaurer(std::slice::from_ref(&jete), std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
         assert!(jete.exists(), "bien dans la Corbeille, pas effacé");
         std::fs::remove_dir_all(d).unwrap();
     }

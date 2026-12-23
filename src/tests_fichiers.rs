@@ -64,6 +64,7 @@ impl Drop for Bac {
 struct Fin {
     erreurs: Vec<String>,
     undo: Option<Undo>,
+    question: Option<crate::ops::Transfert>,
 }
 
 /// Opération menée à son terme ; `pendant` est appelé à chaque avancement.
@@ -73,13 +74,17 @@ fn faire_en(op: Op, mut pendant: impl FnMut(&Ops, &crate::copie::Avance)) -> Fin
     loop {
         match ops.rx.recv_timeout(Duration::from_secs(60)).expect("opération trop longue") {
             OpEvent::Progress { avance, .. } => pendant(&ops, &avance),
-            OpEvent::Finished { errors, undo, .. } => return Fin { erreurs: errors, undo },
+            OpEvent::Finished(f) => return Fin { erreurs: f.errors, undo: f.undo, question: f.question },
         }
     }
 }
 
 fn faire(op: Op) -> Fin {
     faire_en(op, |_, _| {})
+}
+
+fn defaire(quoi: Undo) -> Op {
+    Op::Defaire { quoi, refaire: false }
 }
 
 /// Fichier tenu par le test, partage interdit.
@@ -209,7 +214,7 @@ fn copie_annulee_se_defait() {
     let fin = faire_en(Op::Copy { srcs: vec![b.join("src")], dst: b.dir("dst") }, |ops, _| ops.cancel.store(true, SeqCst));
     assert!(noms(&b.join("dst/src")).len() < 3000);
     let Some(Undo::Created(v)) = fin.undo else { panic!("rien à annuler : {:?}", fin.erreurs) };
-    assert!(faire(Op::TrashForUndo(v)).erreurs.is_empty());
+    assert!(faire(defaire(Undo::Created(v))).erreurs.is_empty());
     assert_eq!(noms(&b.join("dst")).len(), 0);
 }
 
@@ -262,7 +267,7 @@ fn renommage_en_lot_echange_et_chaine() {
     assert_eq!([lire("a"), lire("b"), lire("d"), lire("e"), lire("f"), lire("pris"), lire("occupe")], ["b", "a", "c", "d", "e", "pris", "occupe"]);
     assert_eq!(noms(&b), ["a", "b", "casse", "d", "e", "f", "occupe", "pris"]);
     let Some(Undo::Moved(v)) = fin.undo else { panic!() };
-    assert!(faire(Op::MoveBack(v)).erreurs.is_empty());
+    assert!(faire(defaire(Undo::Moved(v))).erreurs.is_empty());
     assert_eq!([lire("a"), lire("b"), lire("c"), lire("d"), lire("e")], ["a", "b", "c", "d", "e"]);
     assert!(noms(&b).contains(&"Casse".to_string()));
 }
@@ -309,10 +314,10 @@ fn restauration_place_prise() {
     let f = b.ecrire("a.txt", b"ancien");
     let Some(Undo::Trashed { paths, at }) = faire(Op::Trash(vec![f.clone()])).undo else { panic!() };
     std::fs::write(&f, b"nouveau").unwrap();
-    let fin = faire(Op::Restore { paths: paths.clone(), since: at });
+    let fin = faire(defaire(Undo::Trashed { paths: paths.clone(), at }));
     assert_eq!(fin.erreurs, ["a.txt existe déjà"]);
     std::fs::remove_file(&f).unwrap();
-    assert!(faire(Op::Restore { paths, since: at }).erreurs.is_empty());
+    assert!(faire(defaire(Undo::Trashed { paths, at })).erreurs.is_empty());
     assert_eq!(std::fs::read(&f).unwrap(), b"ancien");
 }
 
@@ -357,8 +362,8 @@ fn zip_plus_de_4_go() {
     let ops = Ops::new(&egui::Context::default());
     ops.submit(Op::Zip { srcs: vec![f], dst: zip.clone() });
     loop {
-        if let OpEvent::Finished { errors, .. } = ops.rx.recv_timeout(Duration::from_secs(600)).unwrap() {
-            assert!(errors.is_empty(), "{errors:?}");
+        if let OpEvent::Finished(f) = ops.rx.recv_timeout(Duration::from_secs(600)).unwrap() {
+            assert!(f.errors.is_empty(), "{:?}", f.errors);
             break;
         }
     }
@@ -412,7 +417,7 @@ fn git_restaurer_ne_perd_rien() {
     }
     assert!(statut(&b).is_empty());
     assert!(!ajoute.exists() && b.join("ancien.txt").exists() && !b.join("nouveau.txt").exists());
-    crate::corbeille::restaurer(std::slice::from_ref(&ajoute), std::time::SystemTime::now()).expect("dans la Corbeille");
+    crate::corbeille::restaurer(std::slice::from_ref(&ajoute), std::time::SystemTime::now() - Duration::from_secs(60)).expect("dans la Corbeille");
     assert_eq!(std::fs::read(&ajoute).unwrap(), b"jamais commite");
 }
 
@@ -603,7 +608,9 @@ fn chemin_a_barres_et_total_des_dossiers() {
     tourner(&ctx, &mut app, |a| a.tab().view.len() == 1 && a.sizes.map.values().any(|&t| t > 0));
     let e = app.tab().entries.clone();
     assert_eq!(app.sizes.map.get(&e[0].path), Some(&9000));
-    assert_eq!(app.total(e.iter()), Some(crate::fsx::human_size(9000)));
+    assert_eq!(app.tab().entete(&app.sizes).1.texte(true), Some(crate::fsx::human_size(9000)));
+    app.apply(Action::SelectAll);
+    assert_eq!(app.tab().choix(&app.sizes).1.octets, 9000);
 }
 
 /// Tri par taille choisi pour un seul dossier : refait quand les tailles arrivent.
@@ -646,4 +653,256 @@ fn dedans_et_chemins_deplaces() {
     assert_eq!(m(r"C:\İİİ\Été\x.txt", r"C:\İİİ", r"D:\n"), Some(PathBuf::from(r"D:\n\Été\x.txt")));
     assert_eq!(m(r"c:\a\B", r"C:\A", r"D:\n"), Some(PathBuf::from(r"D:\n\B")));
     assert_eq!(m(r"C:\ab", r"C:\a", r"D:\n"), None);
+}
+
+// ---------- Étape 2 : rapidité et confort ----------
+
+/// Même nom : remplacer fusionne les dossiers, ignorer ne touche à rien, et tout s'annule.
+#[test]
+fn meme_nom_remplacer_ignorer_annuler() {
+    use crate::ops::Transfert;
+    // (« sans-corbeille » : comme sur une clé USB, l'ancien attend sous un autre nom)
+    for (nom, corbeille) in [("fusion", true), ("sans-corbeille", false)] {
+        let b = Bac::neuf(nom);
+        let remplir = || {
+            for d in ["src", "dst"] {
+                let _ = std::fs::remove_dir_all(b.join(d));
+            }
+            b.ecrire("src/Projet/commun.txt", b"neuf");
+            b.ecrire("src/Projet/sous/seul.txt", b"seul");
+            b.ecrire("src/a.txt", b"neuf");
+            b.ecrire("dst/Projet/commun.txt", b"vieux");
+            b.ecrire("dst/Projet/garde.txt", b"garde");
+            b.ecrire("dst/a.txt/dossier.txt", b"un dossier du nom d'un fichier");
+        };
+        let t = |deplacer| Transfert { srcs: vec![b.join("src/Projet"), b.join("src/a.txt")], dst: b.join("dst"), deplacer };
+        let lire = |f: &str| std::fs::read_to_string(b.join(f)).unwrap_or_default();
+        remplir();
+        let fin = faire(Op::Verifier(t(false)));
+        assert_eq!(fin.question.map(|q| q.pris().len()), Some(2), "rien n'est fait sans réponse");
+        assert_eq!(lire("dst/Projet/commun.txt"), "vieux");
+        for deplacer in [false, true] {
+            remplir();
+            let fin = faire(t(deplacer).fusion(false));
+            assert!(fin.erreurs.is_empty(), "{:?}", fin.erreurs);
+            assert_eq!([lire("dst/Projet/commun.txt"), lire("dst/Projet/sous/seul.txt"), lire("dst/Projet/garde.txt")], ["neuf", "seul", "garde"]);
+            assert_eq!((lire("dst/a (2).txt"), lire("dst/a.txt/dossier.txt").is_empty()), ("neuf".into(), false), "un fichier ne remplace pas un dossier");
+            assert_eq!(b.join("src/Projet").exists(), !deplacer);
+            assert_eq!(noms(&b.join("dst/Projet")), ["commun.txt", "garde.txt", "sous"], "rien ne traîne");
+            let retour = faire(defaire(fin.undo.unwrap()));
+            assert!(retour.erreurs.is_empty(), "{:?}", retour.erreurs);
+            assert_eq!([lire("src/Projet/commun.txt"), lire("src/Projet/sous/seul.txt")], ["neuf", "seul"]);
+            assert_eq!(lire("dst/Projet/commun.txt"), if corbeille { "vieux" } else { "" });
+            // Ctrl+Y puis Ctrl+Z encore
+            let refait = faire(Op::Defaire { quoi: retour.undo.unwrap(), refaire: true });
+            assert!(refait.erreurs.is_empty() && lire("dst/Projet/commun.txt") == "neuf", "{:?}", refait.erreurs);
+            assert!(faire(defaire(refait.undo.unwrap())).erreurs.is_empty());
+            assert_eq!(lire("dst/Projet/commun.txt"), if corbeille { "vieux" } else { "" });
+        }
+        remplir();
+        let fin = faire(t(true).fusion(true));
+        assert!(fin.erreurs.is_empty(), "{:?}", fin.erreurs);
+        assert_eq!([lire("dst/Projet/commun.txt"), lire("src/Projet/commun.txt"), lire("dst/Projet/sous/seul.txt"), lire("src/a.txt")], ["vieux", "neuf", "seul", "neuf"]);
+    }
+}
+
+/// Un remplacement qui échoue (source tenue) laisse l'ancien fichier en place.
+#[test]
+fn remplacement_refuse_garde_l_ancien() {
+    for nom in ["refus", "refus-sans-corbeille"] {
+        let b = Bac::neuf(nom);
+        let (s, d) = (b.ecrire("src/a.txt", b"neuf"), b.ecrire("dst/a.txt", b"vieux"));
+        let pris = tenir(&s);
+        let fin = faire(crate::ops::Transfert { srcs: vec![s.clone()], dst: b.join("dst"), deplacer: false }.fusion(false));
+        assert!(!fin.erreurs.is_empty());
+        drop(pris);
+        assert_eq!((std::fs::read(&d).unwrap(), noms(&b.join("dst"))), (b"vieux".to_vec(), vec!["a.txt".to_string()]));
+    }
+}
+
+/// La question à l'écran : Entrée garde les deux, Échap ne fait rien, et le presse-papiers suit.
+#[test]
+fn question_des_noms_deja_pris() {
+    use crate::app::Conflit;
+    use egui::Key;
+    let b = Bac::neuf("question");
+    let f = b.ecrire("src/a.txt", b"neuf");
+    b.ecrire("dst/a.txt", b"vieux");
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.join("dst")]);
+    let coller = |app: &mut App, coupe: bool| {
+        crate::winx::set_files(std::slice::from_ref(&f), coupe);
+        app.apply(Action::Paste(b.join("dst")));
+        attendre_ops(&ctx, app);
+        assert_eq!(app.conflits.len(), 1);
+        touches(&ctx, app, &[]);
+    };
+    coller(&mut app, false);
+    touches(&ctx, &mut app, &[Key::Escape]);
+    attendre_ops(&ctx, &mut app);
+    assert_eq!((app.conflits.len(), noms(&b.join("dst")).len()), (0, 1));
+    coller(&mut app, false);
+    touches(&ctx, &mut app, &[Key::Enter]);
+    attendre_ops(&ctx, &mut app);
+    assert_eq!(noms(&b.join("dst")), ["a (2).txt", "a.txt"]);
+    coller(&mut app, true);
+    app.repondre_conflit(Some(Conflit::Remplacer));
+    attendre_ops(&ctx, &mut app);
+    assert_eq!((std::fs::read(b.join("dst/a.txt")).unwrap(), f.exists(), crate::winx::get_files()), (b"neuf".to_vec(), false, None));
+}
+
+/// Ctrl+Z puis Ctrl+Y, plusieurs fois ; un travail neuf fait oublier ce qu'on pouvait rétablir.
+#[test]
+fn annuler_puis_retablir() {
+    let b = Bac::neuf("retablir");
+    let f = b.ecrire("a.txt", b"x");
+    b.dir("dst");
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.0.clone()]);
+    app.ops.submit(Op::Move { srcs: vec![f.clone()], dst: b.join("dst") });
+    app.ops.submit(Op::Trash(vec![b.join("dst/a.txt")]));
+    attendre_ops(&ctx, &mut app);
+    let etat = |app: &App| (f.exists(), b.join("dst/a.txt").exists(), app.undo.len(), app.refaire.len());
+    assert_eq!(etat(&app), (false, false, 2, 0));
+    let attendu = [(Action::Undo, (false, true, 1, 1)), (Action::Undo, (true, false, 0, 2)), (Action::Redo, (false, true, 1, 1)), (Action::Redo, (false, false, 2, 0)), (Action::Redo, (false, false, 2, 0)), (Action::Undo, (false, true, 1, 1))];
+    for (a, e) in attendu {
+        app.apply(a);
+        attendre_ops(&ctx, &mut app);
+        assert_eq!(etat(&app), e);
+    }
+    app.ops.submit(Op::Copy { srcs: vec![b.join("dst/a.txt")], dst: b.0.clone() });
+    attendre_ops(&ctx, &mut app);
+    assert_eq!(app.refaire.len(), 0);
+}
+
+/// Un fichier créé, changé ou supprimé prend sa place exacte, sans retrier la liste.
+#[test]
+fn mise_a_jour_sur_place_egale_au_tri_complet() {
+    let b = Bac::neuf("place");
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.0.clone()]);
+    let mut graine = 7u64;
+    let mut au_sort = |n: u64| { graine = graine.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (graine >> 33) % n };
+    tourner(&ctx, &mut app, |a| !a.tab().loading);
+    for (sort, asc) in [Sort::Name, Sort::Modified, Sort::Kind, Sort::Size].into_iter().flat_map(|s| [(s, true), (s, false)]) {
+        app.s.sorts.clear();
+        (app.s.sort, app.s.asc) = (sort, asc);
+        app.recompute_view(0);
+        for tour in 0..120 {
+            let p = b.join(format!("{} {}{}", ["été", "Zoo", "fichier"][au_sort(3) as usize], au_sort(25), [".txt", ".png", ""][au_sort(3) as usize]));
+            match au_sort(4) {
+                0 if p.is_file() => std::fs::remove_file(&p).unwrap(),
+                0 if p.is_dir() => std::fs::remove_dir(&p).unwrap(),
+                1 if !p.exists() => std::fs::create_dir(&p).unwrap(),
+                _ if !p.is_dir() => std::fs::write(&p, vec![1; au_sort(5000) as usize]).unwrap(),
+                _ => {}
+            }
+            app.apply_path(&p, None);
+            assert!(!app.tab().view_dirty);
+            let voir = |a: &App| a.tab().view.iter().map(|&i| a.tab().entries[i].path.clone()).collect::<Vec<_>>();
+            let vite = voir(&app);
+            app.recompute_view(0);
+            // (deux éléments égaux pour ce tri peuvent s'échanger)
+            let cle = |v: &[PathBuf]| v.iter().map(|p| match sort { Sort::Size => p.metadata().map(|m| if m.is_dir() { "dossier".into() } else { m.len().to_string() }).unwrap(), _ => p.display().to_string() }).collect::<Vec<_>>();
+            assert_eq!(cle(&vite), cle(&voir(&app)), "tour {tour}, tri {} {asc}", sort as u8);
+        }
+    }
+}
+
+/// Des milliers de fichiers d'un coup, y compris pendant la lecture du dossier : la liste est juste.
+#[test]
+fn rafale_de_fichiers() {
+    let b = Bac::neuf("rafale");
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.0.clone()]);
+    tourner(&ctx, &mut app, |a| !a.tab().loading && a.watch_ok);
+    let ecrire = |lot: usize| (0..1500).for_each(|i| std::fs::write(b.join(format!("{lot}-{i}.txt")), b"x").unwrap());
+    ecrire(0);
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 1500);
+    assert_eq!(app.tab().view.len(), 1500);
+    // relecture en cours (F5) pendant que d'autres arrivent et que des anciens partent
+    app.apply(Action::Refresh);
+    ecrire(1);
+    (0..700).for_each(|i| std::fs::remove_file(b.join(format!("0-{i}.txt"))).unwrap());
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 2300);
+    assert_eq!(app.tab().view.len(), 2300);
+}
+
+/// Vue retenue pour un dossier, les autres gardent la leur ; « partout » et le réglage coupé.
+#[test]
+fn vue_par_dossier() {
+    let b = Bac::neuf("vues");
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.dir("Photos"), b.dir("Textes")]);
+    app.choisir_vue(true);
+    assert!(app.grille());
+    app.apply(Action::ActivateTab(1));
+    assert!(!app.grille(), "l'autre dossier reste en liste");
+    app.apply(Action::ActivateTab(0));
+    assert!(app.grille());
+    app.vue_partout();
+    app.apply(Action::ActivateTab(1));
+    assert!(app.grille() && app.s.vues.is_empty());
+    app.s.vue_par_dossier = false;
+    app.choisir_vue(false);
+    app.apply(Action::ActivateTab(0));
+    assert!(!app.grille(), "réglage coupé : une seule vue, comme avant");
+}
+
+#[test]
+fn inverser_la_selection() {
+    let b = Bac::neuf("inverser");
+    ["a", "b", "c"].iter().for_each(|n| { b.ecrire(n, b""); });
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.0.clone()]);
+    tourner(&ctx, &mut app, |a| a.tab().view.len() == 3);
+    app.apply(Action::Select { path: b.join("b"), ctrl: false, shift: false });
+    app.apply(Action::InvertSel);
+    assert_eq!(app.tab().selection(), [b.join("a"), b.join("c")]);
+    app.apply(Action::InvertSel);
+    assert_eq!(app.tab().selection(), [b.join("b")]);
+}
+
+/// « Éjecter » : Files lâche d'abord le disque, sinon Windows le dirait utilisé.
+#[test]
+fn ejecter_lache_le_disque() {
+    use crate::viewer::Lancement;
+    let b = Bac::neuf("ejecter");
+    let racine = b.ancestors().last().unwrap().to_path_buf();
+    let ctx = egui::Context::default();
+    let mut app = appli(&ctx, vec![b.0.clone()]);
+    tourner(&ctx, &mut app, |a| !a.watched.is_empty());
+    assert!(!app.watched.is_empty());
+    app.apply(Action::Ejecter(racine.clone()));
+    assert!(app.watched.is_empty() && matches!(&app.lances[..], [Lancement::Ejecter(p)] if *p == racine));
+    tourner(&ctx, &mut app, |_| true);
+    assert!(app.watched.is_empty(), "pas repris à l'image suivante");
+}
+
+#[test]
+fn vitesse_et_temps_restant() {
+    let il_y_a = |s| Instant::now() - Duration::from_secs(s);
+    let d = crate::app::Debit { points: [(il_y_a(4), 0)].into(), depuis: Some(il_y_a(4)) };
+    let a = crate::copie::Avance { octets: 400 << 20, octets_total: 1000 << 20, ..Default::default() };
+    assert_eq!(d.texte(&a).as_deref(), Some("100 Mo/s · 6 s"));
+    let jeune = crate::app::Debit { points: [(il_y_a(1), 0)].into(), depuis: Some(il_y_a(1)) };
+    assert_eq!(jeune.texte(&a), None, "une copie courte ne dit rien");
+    assert_eq!([59, 60, 61, 3600, 3900].map(crate::fsx::human_duree), ["59 s", "1 min", "2 min", "1 h 00", "1 h 05"]);
+}
+
+/// Index coupé : le fil s'arrête et rend la mémoire.
+#[test]
+fn index_coupe_rend_la_memoire() {
+    unsafe { std::env::set_var("SOCLE_TEST", "1") };
+    let ix = crate::index::Index::start(&egui::Context::default());
+    let reste = std::sync::Arc::downgrade(&ix.data);
+    let autre = ix.clone();
+    drop(ix);
+    assert!(reste.upgrade().is_some(), "une fenêtre s'en sert encore");
+    drop(autre);
+    let t = Instant::now();
+    while reste.strong_count() > 0 && t.elapsed().as_secs() < 20 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reste.strong_count(), 0);
 }

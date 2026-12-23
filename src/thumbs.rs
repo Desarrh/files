@@ -12,12 +12,18 @@ type Key = (PathBuf, u32);
 
 enum Slot {
     Pending,
-    Ready(TextureHandle),
+    /// (texture, octets, dernière image où elle a servi)
+    Ready(TextureHandle, usize, u64),
     Failed,
 }
 
-/// Les textures vivent en RAM (rendu CPU) : on garde un cache raisonnable.
-const MAX_SLOTS: usize = 700;
+/// Les textures vivent en RAM (rendu CPU) : au-delà, celles qui n'ont pas servi depuis le plus
+/// longtemps partent. (Une page de grille en plein écran : 40 à 90 Mo.)
+const MAX_OCTETS: usize = 128 << 20;
+/// Fichiers sans miniature retenus au plus.
+const MAX_CASES: usize = 20_000;
+/// Côtés demandés par l'interface (liste et grille, grande grille et aperçu, plein écran).
+const COTES: [u32; 3] = [320, 640, 1600];
 /// Demandes en attente au plus : au-delà (défilement rapide), les plus anciennes sont oubliées
 /// et seront redemandées si elles reviennent à l'écran.
 const MAX_QUEUE: usize = 200;
@@ -29,6 +35,8 @@ pub struct Thumbs {
     queue: Queue,
     rx: Receiver<(Key, Option<ColorImage>)>,
     cache: HashMap<Key, Slot>,
+    octets: usize,
+    image: u64,
 }
 
 impl Thumbs {
@@ -74,10 +82,11 @@ impl Thumbs {
                 }
             });
         }
-        Thumbs { queue, rx, cache: HashMap::new() }
+        Thumbs { queue, rx, cache: HashMap::new(), octets: 0, image: 0 }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.image += 1;
         while let Ok((key, img)) = self.rx.try_recv() {
             // Demande abandonnée entre-temps (cache vidé) : on jette.
             if !matches!(self.cache.get(&key), Some(Slot::Pending)) {
@@ -88,25 +97,47 @@ impl Thumbs {
                     let name = format!("thumb:{}:{}", key.0.display(), key.1);
                     // Petites images (pixel art) : agrandies sans flou
                     let opts = if img.size[0].max(img.size[1]) <= 128 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
-                    Slot::Ready(ctx.load_texture(name, img, opts))
+                    let octets = img.size[0] * img.size[1] * 4;
+                    self.octets += octets;
+                    Slot::Ready(ctx.load_texture(name, img, opts), octets, self.image)
                 }
                 None => Slot::Failed,
             };
             self.cache.insert(key, slot);
+        }
+        self.alleger();
+    }
+
+    /// Garde les plus récentes sous le plafond (jamais celles de l'image en cours ou d'avant).
+    fn alleger(&mut self) {
+        if self.cache.len() > MAX_CASES {
+            self.cache.retain(|_, s| !matches!(s, Slot::Failed));
+        }
+        if self.octets <= MAX_OCTETS {
+            return;
+        }
+        let mut vieilles: Vec<(u64, usize, Key)> = self.cache.iter().filter_map(|(k, s)| if let Slot::Ready(_, o, vu) = s { (*vu + 1 < self.image).then(|| (*vu, *o, k.clone())) } else { None }).collect();
+        vieilles.sort_unstable_by_key(|v| v.0);
+        for (_, octets, k) in vieilles {
+            // (un peu de marge : pas un tri à chaque image)
+            if self.octets <= MAX_OCTETS / 8 * 7 {
+                break;
+            }
+            self.cache.remove(&k);
+            self.octets -= octets;
         }
     }
 
     /// Renvoie la miniature si prête, sinon la demande.
     pub fn get(&mut self, path: &Path, size: u32) -> Option<TextureHandle> {
         let key = (path.to_path_buf(), size);
-        match self.cache.get(&key) {
-            Some(Slot::Ready(t)) => Some(t.clone()),
+        match self.cache.get_mut(&key) {
+            Some(Slot::Ready(t, _, vu)) => {
+                *vu = self.image;
+                Some(t.clone())
+            }
             Some(_) => None,
             None => {
-                if self.cache.len() > MAX_SLOTS {
-                    // Libère les textures prêtes (elles seront redemandées si on y revient).
-                    self.cache.retain(|_, s| matches!(s, Slot::Pending));
-                }
                 self.cache.insert(key.clone(), Slot::Pending);
                 let (lock, cv) = &*self.queue;
                 if let Ok(mut q) = lock.lock() {
@@ -124,7 +155,11 @@ impl Thumbs {
     }
 
     pub fn invalidate(&mut self, path: &Path) {
-        self.cache.retain(|k, _| k.0 != path);
+        for c in COTES {
+            if let Some(Slot::Ready(_, octets, _)) = self.cache.remove(&(path.to_path_buf(), c)) {
+                self.octets -= octets;
+            }
+        }
     }
 }
 
@@ -205,5 +240,34 @@ fn shell_image(path: &Path, size: u32, icon: bool) -> Option<ColorImage> {
         }
         let sz = [w as usize, h as usize];
         Some(if no_alpha { ColorImage::from_rgba_unmultiplied(sz, &buf) } else { ColorImage::from_rgba_premultiplied(sz, &buf) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Au-delà du plafond, les moins récentes partent ; jamais celles à l'écran.
+    #[test]
+    fn plafond_en_octets() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::new(&ctx);
+        let tex = ctx.load_texture("t", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
+        let mo = 1 << 20;
+        for i in 0..300u64 {
+            t.image = i;
+            t.cache.insert((PathBuf::from(format!("{i}")), 320), Slot::Ready(tex.clone(), mo, i));
+            t.octets += mo;
+            t.alleger();
+            assert!(t.octets <= MAX_OCTETS + mo && t.cache.contains_key(&(PathBuf::from(format!("{i}")), 320)));
+        }
+        assert_eq!(t.octets, t.cache.len() * mo);
+        assert!(t.cache.len() > 100, "pas tout d'un coup : {}", t.cache.len());
+        // tout est à l'écran : rien ne part
+        t.cache.values_mut().for_each(|s| if let Slot::Ready(_, _, vu) = s { *vu = 300 });
+        (t.image, t.octets) = (300, MAX_OCTETS * 2);
+        let n = t.cache.len();
+        t.alleger();
+        assert_eq!(t.cache.len(), n);
     }
 }

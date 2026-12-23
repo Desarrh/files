@@ -402,6 +402,7 @@ fn nul_split(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Résultat d'un instantané.
+#[derive(Default)]
 pub struct Snap {
     pub tree: String,
     /// Trop gros (ou au-delà du budget des non suivis) : pas dans l'instantané.

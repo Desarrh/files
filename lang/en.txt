@@ -735,3 +735,19 @@ Finir puis fermer = Finish, then close
 Rester = Stay
 zip invalide : {e} = invalid zip: {e}
 curl introuvable : {e} = curl not found: {e}
+
+# --- 0.22 : même nom, rétablir, vue par dossier, éjecter ---
+{n} nom déjà pris|{n} noms déjà pris = {n} name already in use|{n} names already in use
+Remplacer = Replace
+Ignorer = Skip
+Nouveau = New
+Actuel = Current
+Les dossiers sont fusionnés = Folders are merged
+Rétablissement = Redo
+Rétablissement : {label} = Redoing: {label}
+Rien à rétablir = Nothing to redo
+Inverser la sélection = Invert selection
+Cette vue pour tous les dossiers = Use this view for all folders
+Vue par dossier = View per folder
+Liste ou grille, retenue pour chaque dossier = List or grid, remembered for each folder
+Éjecter = Eject

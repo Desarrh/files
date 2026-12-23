@@ -19,7 +19,7 @@ impl App {
         // Candidats (dossiers visités, épinglés, accès rapide, disques, sous-dossiers) : notés et
         // vérifiés sur le disque seulement quand la saisie change, pas à chaque image.
         let q = self.goto.as_ref().map(|g| g.query.trim().to_lowercase()).unwrap_or_default();
-        if self.goto.as_ref().and_then(|g| g.folders_q.as_ref()) != Some(&q) {
+        if self.goto.as_ref().and_then(|g| g.demandee.as_ref()) != Some(&q) {
             // Candidats : dossiers visités, épinglés, accès rapide, disques, sous-dossiers du dossier courant.
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
             let mut cands: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
@@ -60,55 +60,47 @@ impl App {
                 let l = p.to_lowercase();
                 fixed.iter().any(|r| l.starts_with(r.as_str()))
             };
-            let folders: Vec<String> = scored
-                .into_iter()
-                .map(|x| x.1)
-                .filter(|p| if on_fixed(p) { Path::new(p).is_dir() } else { !p.starts_with(r"\\") })
-                .take(if q.len() >= 2 { 6 } else { 12 })
-                .collect();
+            let combien = if q.len() >= 2 { 6 } else { 12 };
+            let candidats: Vec<(String, bool)> = scored.into_iter().map(|(_, p)| (on_fixed(&p), p)).filter(|(fixe, p)| *fixe || !p.starts_with(r"\\")).map(|(fixe, p)| (p, fixe)).collect();
+            // Index global : tous les fichiers des disques
+            let trouves = match &self.index {
+                Some(ix) if q.len() >= 2 => ix.data.read().map(|d| d.search(&q, 40)).unwrap_or_default(),
+                _ => vec![],
+            };
+            // Existent-ils encore ? Demandé au disque par un fil : un disque en veille n'arrête pas la frappe.
             let g = self.goto.as_mut().unwrap();
-            g.folders = folders;
-            g.folders_q = Some(q.clone());
+            g.demandee = Some(q.clone());
+            let (tx, ctx) = (g.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let nom = |p: &Path, sinon: &str| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| sinon.to_string());
+                let mut r: Vec<(PathBuf, bool, String, bool)> = candidats
+                    .into_iter()
+                    .filter(|(p, fixe)| !fixe || Path::new(p).is_dir())
+                    .take(combien)
+                    .map(|(p, _)| (PathBuf::from(&p), true, nom(Path::new(&p), &p), false))
+                    .collect();
+                let dossiers: Vec<String> = r.iter().map(|x| x.0.to_string_lossy().to_lowercase()).collect();
+                r.extend(trouves.into_iter().filter(|h| !dossiers.iter().any(|f| *f == h.path.to_string_lossy()) && h.path.exists()).take(12).map(|h| {
+                    let path = crate::index::real_case(&h.path); // (vraie casse)
+                    let name = nom(&path, &h.name);
+                    (path, h.is_dir, name, true)
+                }));
+                let _ = tx.send((q, r));
+                ctx.request_repaint();
+            });
         }
-        let g = self.goto.as_mut().unwrap();
-        let folders = g.folders.clone();
-        // Index global : tous les fichiers des disques (recalculé seulement quand la saisie change)
         let (indexed, scanning) = match &self.index {
             Some(ix) => (ix.data.read().map(|d| d.len()).unwrap_or(0), ix.scanning.load(std::sync::atomic::Ordering::Relaxed)),
             None => (0, false),
         };
-        if g.hits_q != q {
-            g.hits_q = q.clone();
-            g.hits = match &self.index {
-                Some(ix) if q.len() >= 2 => ix
-                    .data
-                    .read()
-                    .map(|d| d.search(&q, 40))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|h| !folders.iter().any(|f| f.to_lowercase() == h.path.to_string_lossy()))
-                    .filter(|h| h.path.exists())
-                    .take(12)
-                    .map(|h| {
-                        // vraie casse, relue seulement pour les résultats affichés
-                        let path = crate::index::real_case(&h.path);
-                        let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(h.name);
-                        (path, h.is_dir, name)
-                    })
-                    .collect(),
-                _ => vec![],
-            };
+        let g = self.goto.as_mut().unwrap();
+        while let Ok((q, r)) = g.rx.try_recv() {
+            if g.demandee.as_ref() == Some(&q) {
+                (g.repondue, g.resultats) = (Some(q), r);
+            }
         }
-        // Liste unique : (chemin, dossier ?, nom affiché, vient de l'index ?)
-        let mut results: Vec<(PathBuf, bool, String, bool)> = folders
-            .iter()
-            .map(|f| {
-                let pb = PathBuf::from(f);
-                let name = pb.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
-                (pb, true, name, false)
-            })
-            .collect();
-        results.extend(g.hits.iter().map(|(p, d, n)| (p.clone(), *d, n.clone(), true)));
+        let a_jour = g.repondue == g.demandee;
+        let results = g.resultats.clone();
         if g.sel >= results.len() {
             g.sel = results.len().saturating_sub(1);
         }
@@ -136,10 +128,14 @@ impl App {
             close = true;
         }
         if enter {
+            g.entree = Some(ctrl);
+        }
+        // (Entrée tapée plus vite que la réponse : elle l'attend, sinon elle ouvrirait un résultat d'avant)
+        if let Some(ctrl) = if a_jour { g.entree.take() } else { None } {
             if let Some(r) = results.get(g.sel) {
                 go = Some((r.0.clone(), ctrl, r.1));
-            } else if Path::new(g.query.trim()).is_dir() {
-                go = Some((PathBuf::from(g.query.trim()), ctrl, true));
+            } else if fsx::chemin_saisi(&g.query).is_absolute() {
+                go = Some((fsx::chemin_saisi(&g.query), ctrl, true)); // (l'onglet dit s'il est introuvable)
             }
         }
 
@@ -185,7 +181,7 @@ impl App {
                             }
                         });
                         ui.add_space(6.0);
-                        if results.is_empty() {
+                        if results.is_empty() && a_jour {
                             ui.label(RichText::new(tr!("Aucun résultat")).color(p.muted)).on_hover_text(tr!("Entrée ouvre un chemin tapé en entier"));
                         }
                         let cherche = crate::filtre::Filtre::lire(&g.query).surligne().to_string();

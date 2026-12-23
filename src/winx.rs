@@ -838,3 +838,53 @@ pub fn reg_nombre(cle: &str, nom: &str) -> Option<u32> {
     let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w(cle).as_ptr(), w(nom).as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut _, &mut n) };
     (r == 0).then_some(v)
 }
+
+/// Clé, carte, lecteur ou disque branché en USB : Windows sait-il l'éjecter ? (aucun droit, aucun
+/// accès au contenu ; quelques microsecondes)
+#[cfg(windows)]
+pub fn ejectable(racine: &std::path::Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, OPEN_EXISTING};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageDeviceProperty};
+    let nom = racine.to_string_lossy();
+    let lettre = nom.trim_end_matches('\\');
+    match unsafe { GetDriveTypeW(wide(&format!(r"{lettre}\")).as_ptr()) } {
+        2 | 5 => return true, // amovible, CD
+        3 => {}
+        _ => return false,
+    }
+    unsafe {
+        let h = CreateFileW(wide(&format!(r"\\.\{lettre}")).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+        let mut d: STORAGE_DEVICE_DESCRIPTOR = std::mem::zeroed();
+        let mut lus = 0u32;
+        let ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, (&raw const q).cast(), size_of_val(&q) as u32, (&raw mut d).cast(), size_of_val(&d) as u32, &mut lus, std::ptr::null_mut());
+        CloseHandle(h);
+        ok != 0 && [BusTypeUsb, BusType1394, BusTypeSd, BusTypeMmc].contains(&d.BusType)
+    }
+}
+
+/// « Éjecter » de Windows, sur un fil (il attend le disque, et dit lui-même s'il est utilisé).
+#[cfg(windows)]
+pub fn ejecter(racine: &std::path::Path) {
+    let racine = wide(&racine.to_string_lossy());
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows_sys::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+        let verbe = wide("eject");
+        unsafe {
+            CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
+            i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            i.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC;
+            i.lpVerb = verbe.as_ptr();
+            i.lpFile = racine.as_ptr();
+            ShellExecuteExW(&mut i);
+            CoUninitialize();
+        }
+    });
+}

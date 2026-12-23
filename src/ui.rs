@@ -1,5 +1,5 @@
 //! Dessin de l'interface.
-use crate::app::{Act, Action, App, Confirm, DragPaths, Sort, MARK_SECS};
+use crate::app::{Act, Action, App, Confirm, Conflit, DragPaths, Sort, MARK_SECS};
 use crate::fsx::{self, Entry};
 use crate::git::{self, LineKind};
 use egui::{
@@ -95,9 +95,9 @@ impl App {
             .show(ui, |ui| {
                 self.draw_tabs(ui);
                 // (choisir une vue dans la barre quitte les doublons)
-                let vue = (self.s.grid, self.s.space_map, self.s.dev);
+                let vue = (self.grille(), self.s.space_map, self.s.dev);
                 self.draw_toolbar(ui);
-                if vue != (self.s.grid, self.s.space_map, self.s.dev) {
+                if vue != (self.grille(), self.s.space_map, self.s.dev) {
                     self.doublons_cacher();
                 }
                 // L'aperçu se retire tant que la fenêtre ne laisse pas assez de place aux fichiers.
@@ -144,6 +144,7 @@ impl App {
         self.draw_drag_ghost(ui);
         self.draw_confirm(ui);
         self.draw_blocage(ui);
+        self.draw_conflit(ui);
         self.draw_fermeture(ui);
         self.draw_sync_windows(ui);
         self.draw_share_windows(ui);
@@ -248,36 +249,15 @@ impl App {
         self.apparence_ouverte = open;
     }
 
-    /// Taille totale, dossiers compris. « … » : des dossiers sont encore en calcul. Sans la taille des
-    /// dossiers (réglage), celle des fichiers seuls ; rien à dire s'il n'y en a pas.
-    pub fn total<'a>(&self, elements: impl Iterator<Item = &'a fsx::Entry>) -> Option<String> {
-        let (mut octets, mut fichiers, mut inconnus) = (0u64, 0usize, 0usize);
-        for e in elements {
-            if !e.is_dir {
-                (octets, fichiers) = (octets + e.size, fichiers + 1);
-            } else if let Some(t) = self.sizes.map.get(&e.path) {
-                (octets, fichiers) = (octets + t, fichiers + 1);
-            } else {
-                inconnus += 1;
-            }
-        }
-        match (inconnus, self.s.folder_sizes) {
-            (0, _) | (_, false) => (fichiers > 0).then(|| fsx::human_size(octets)),
-            _ if octets == 0 => Some("…".into()),
-            _ => Some(format!("{}…", fsx::human_size(octets))),
-        }
-    }
-
     /// En-tête de la zone principale : nom du dossier, nombre d'éléments et taille des fichiers.
     fn draw_head(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let t = self.tab();
         let (title, n) = match &t.search {
             Some(s) => (tr!("Résultats dans {dossier}", dossier = t.title()), s.results.len()),
-            None if t.arbre && !t.deplies.is_empty() => (t.title(), t.view.iter().filter(|&&i| t.entries.get(i).is_some_and(|e| e.niveau == 0)).count()),
-            None => (t.title(), t.view.len()),
+            None => (t.title(), t.entete(&self.sizes).0),
         };
-        let taille = if t.search.is_none() { self.total(t.view.iter().filter_map(|&i| t.entries.get(i)).filter(|e| e.niveau == 0)) } else { None };
+        let taille = if t.search.is_none() { t.entete(&self.sizes).1.texte(self.s.folder_sizes) } else { None };
         // titre centré à 26 du haut, cartes à 54 (maquette A)
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 49.0), Sense::hover());
         let rect = Rect::from_min_size(rect.min, vec2(rect.width(), 52.0));
@@ -488,17 +468,17 @@ impl App {
                         // (Bureau / Dev : en haut de la barre latérale)
                         if !self.s.dev && !repli.vues {
                             ui.add_space(4.0);
-                            let (grid, map) = (self.s.grid && !self.s.space_map, self.s.space_map);
+                            let (grid, map) = (self.grille() && !self.s.space_map, self.s.space_map);
                             let look = |on: bool| if on { Look::active(&p) } else { Look::tool(&p) };
                             // (de droite à gauche : Liste | Grille | Carte)
                             if icons::button(ui, Icon::Chart, 32.0, look(map), tr!("Carte de l’espace disque (Ctrl+3)")).clicked() {
                                 self.s.space_map = true;
                             }
                             if icons::button(ui, Icon::Grid, 32.0, look(grid), tr!("Grille / miniatures (Ctrl+2)")).clicked() {
-                                (self.s.grid, self.s.space_map) = (true, false);
+                                self.choisir_vue(true);
                             }
                             if icons::button(ui, Icon::ListView, 32.0, look(!grid && !map), tr!("Liste détaillée (Ctrl+1)")).clicked() {
-                                (self.s.grid, self.s.space_map) = (false, false);
+                                self.choisir_vue(false);
                             }
                         }
                         ui.add_space(4.0);
@@ -539,14 +519,14 @@ impl App {
             ui.set_min_width(240.0);
             // boutons qui ne tiennent pas dans la barre (fenêtre étroite)
             if repli.vues && !self.s.dev {
-                let (grid, map) = (self.s.grid && !self.s.space_map, self.s.space_map);
+                let (grid, map) = (self.grille() && !self.s.space_map, self.s.space_map);
                 for (nom, actif, g, m) in [
                     (tr!("Liste détaillée (Ctrl+1)"), !grid && !map, false, false),
                     (tr!("Grille / miniatures (Ctrl+2)"), grid, true, false),
-                    (tr!("Carte de l’espace disque (Ctrl+3)"), map, self.s.grid, true),
+                    (tr!("Carte de l’espace disque (Ctrl+3)"), map, grid, true),
                 ] {
                     if ui.radio(actif, nom).clicked() {
-                        (self.s.grid, self.s.space_map) = (g, m);
+                        if m { self.s.space_map = true } else { self.choisir_vue(g) }
                         ui.close();
                     }
                 }
@@ -575,6 +555,7 @@ impl App {
                 }
             }
             ui.checkbox(&mut self.s.preview, tr!("Volet d’aperçu"));
+            ui.checkbox(&mut self.s.vue_par_dossier, tr!("Vue par dossier")).on_hover_text(tr!("Liste ou grille, retenue pour chaque dossier"));
             ui.add_enabled_ui(self.viewer.is_some(), |ui| {
                 ui.checkbox(&mut self.s.use_viewer, tr!("Viewer"))
                     .on_hover_text(tr!("Ouvre médias, PDF, Word et code dans Viewer"))
@@ -593,12 +574,7 @@ impl App {
                 .on_hover_text(tr!("Recherche sur les disques et onglet « Récents »"))
                 .changed()
             {
-                self.index = if self.s.global_index { Some(crate::index::Index::start(&crate::app::ctx_commun(&self.ctx))) } else { None };
-                if self.s.global_index {
-                    self.start_recents();
-                } else {
-                    self.recents_live = None;
-                }
+                self.suivre_index();
             }
             if ui.checkbox(&mut self.s.folder_sizes, tr!("Taille des dossiers")).changed() {
                 for t in &mut self.tabs {
@@ -907,7 +883,7 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     // (le nombre d'éléments est dans l'en-tête de la zone principale)
                     let t = self.tab();
-                    let sel = t.selection();
+                    let (sel, total) = t.choix(&self.sizes);
                     let mut txt = String::new();
                     if let Some(s) = &t.search {
                         if s.running {
@@ -919,7 +895,7 @@ impl App {
                             txt += " · ";
                         }
                         txt += &tr!("{n} sélectionné|{n} sélectionnés", n = sel.len());
-                        if let Some(taille) = self.total(t.source().iter().filter(|e| t.selected.contains(&e.path))) {
+                        if let Some(taille) = total.texte(self.s.folder_sizes) {
                             txt += " · ";
                             txt += &taille;
                         }
@@ -934,7 +910,8 @@ impl App {
                     }
                     if let Some((label, a)) = &self.progress {
                         let compte = if a.total > 1 { format!(" {}/{}", a.fait, a.total) } else { String::new() };
-                        ui.add(egui::ProgressBar::new(a.part()).desired_width(140.0).text(format!("{label}{compte} — {}", a.nom)));
+                        let suite = self.debit.texte(a).unwrap_or_else(|| a.nom.clone());
+                        ui.add(egui::ProgressBar::new(a.part()).desired_width(180.0).text(format!("{label}{compte} — {suite}"))).on_hover_text(&a.nom);
                         if ui.small_button(tr!("Annuler")).clicked() {
                             self.cancel_ops();
                         }
@@ -1058,7 +1035,7 @@ impl App {
             });
             return;
         }
-        if self.s.grid {
+        if self.grille() {
             self.draw_grid(ui);
         } else {
             self.draw_list(ui);
@@ -1442,15 +1419,14 @@ impl App {
         if resp.secondary_clicked() && !selected {
             acts.push(Action::SelectOnly(e.path.clone()));
         }
-        let targets = if selected { self.tab().selection() } else { vec![e.path.clone()] };
+        // (liste gardée : elle n'est recopiée qu'au moment d'agir)
+        let targets = if selected { self.tab().choix(&self.sizes).0 } else { std::rc::Rc::new(vec![e.path.clone()]) };
         // Maj+clic droit : directement le menu complet de Windows (comme dans l'Explorateur)
         if resp.secondary_clicked() && mods.shift {
-            acts.push(Action::NativeMenu(targets.clone()));
+            acts.push(Action::NativeMenu(targets.to_vec()));
         }
         if resp.drag_started() {
-            let t = self.tab();
-            let paths = if selected { t.selection() } else { vec![e.path.clone()] };
-            resp.dnd_set_drag_payload(DragPaths(paths));
+            resp.dnd_set_drag_payload(DragPaths(targets.to_vec()));
         }
         if e.is_dir {
             if let Some(d) = resp.dnd_release_payload::<DragPaths>() {
@@ -1487,7 +1463,7 @@ impl App {
             }
             if !e.is_dir && has_viewer && crate::viewer::handles(&e.ext) {
                 if ui.button(tr!("Ouvrir avec Viewer")).clicked() {
-                    acts.push(Action::OpenInViewer(targets.clone()));
+                    acts.push(Action::OpenInViewer(targets.to_vec()));
                     ui.close();
                 }
             }
@@ -1500,7 +1476,7 @@ impl App {
                         let b = ui.button(label);
                         let b = if t.detail.is_empty() { b } else { b.on_hover_text(&t.detail) };
                         if b.clicked() {
-                            acts.push(Action::Convert(t.ext.clone(), targets.clone()));
+                            acts.push(Action::Convert(t.ext.clone(), targets.to_vec()));
                             ui.close();
                         }
                     }
@@ -1555,7 +1531,7 @@ impl App {
                 ui.close();
             }
             if ui.button(tr!("Compresser en .zip")).clicked() {
-                acts.push(Action::Zip(targets.clone()));
+                acts.push(Action::Zip(targets.to_vec()));
                 ui.close();
             }
             if e.ext == "zip" && ui.button(tr!("Extraire ici")).clicked() {
@@ -1579,7 +1555,7 @@ impl App {
             self.sync_menu(ui, &e.path, e.is_dir, acts);
             self.share_menu(ui, &targets, acts);
             if ui.button(tr!("Vers le téléphone…")).on_hover_text(tr!("Par le Wi-Fi, avec un code QR")).clicked() {
-                acts.push(Action::Telephone(crate::telephone::Mode::Envoi(targets.clone())));
+                acts.push(Action::Telephone(crate::telephone::Mode::Envoi(targets.to_vec())));
                 ui.close();
             }
             if ui.button(tr!("Explorateur Windows")).clicked() {
@@ -1596,7 +1572,7 @@ impl App {
             }
             ui.separator();
             if ui.button(tr!("Menu Windows   Maj+clic droit")).clicked() {
-                acts.push(Action::NativeMenu(targets.clone()));
+                acts.push(Action::NativeMenu(targets.to_vec()));
                 ui.close();
             }
         }));
@@ -1606,7 +1582,7 @@ impl App {
     fn draw_preview(&mut self, ui: &mut Ui) {
         let p = self.pal;
         let t = self.tab();
-        let sel = t.selection();
+        let (sel, total) = t.choix(&self.sizes);
         let doublons = self.doublons.as_ref().filter(|d| d.visible);
         let focus = if let Some(d) = doublons {
             d.focus.clone()
@@ -1620,7 +1596,7 @@ impl App {
             return;
         }
         if doublons.is_none() && sel.len() > 1 {
-            let taille = self.total(t.source().iter().filter(|e| t.selected.contains(&e.path)));
+            let taille = total.texte(self.s.folder_sizes);
             ui.label(RichText::new(tr!("{n} sélectionné|{n} sélectionnés", n = sel.len())).size(15.0).strong());
             ui.label(RichText::new(taille.unwrap_or_default()).color(p.muted));
             return;
@@ -2421,6 +2397,59 @@ impl App {
                 self.fermeture = crate::app::Fermeture::Arret;
             }
             Some(_) => self.fermeture = crate::app::Fermeture::Non,
+            None => {}
+        }
+    }
+
+    /// Noms déjà pris à l'arrivée : une seule réponse pour tous.
+    fn draw_conflit(&mut self, ui: &mut Ui) {
+        let Some((t, _)) = self.conflits.front().filter(|_| self.confirm.is_none() && self.blocage.is_none()) else { return };
+        let id = egui::Id::new("conflit");
+        // (lus une fois : la question peut rester longtemps à l'écran)
+        let clef = (t.dst.clone(), t.srcs.len(), self.ops_finies);
+        let lus = ui.data(|d| d.get_temp::<(_, Vec<PathBuf>, bool, Option<[String; 2]>)>(id)).filter(|l| l.0 == clef);
+        let (_, pris, dossiers, detail) = lus.unwrap_or_else(|| {
+            let pris = t.pris();
+            let dit = |p: &std::path::Path| p.metadata().ok().filter(|m| m.is_file()).map(|m| format!("{} · {}", fsx::human_size(m.len()), fsx::human_time(m.modified().ok())));
+            let detail = match pris.as_slice() {
+                [s] => dit(s).zip(dit(&t.place(s))).map(|(a, b)| [a, b]),
+                _ => None,
+            };
+            let l = (clef, pris.clone(), pris.iter().any(|p| p.is_dir()), detail);
+            ui.data_mut(|d| d.insert_temp(id, l.clone()));
+            l
+        });
+        let nom = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let titre = match pris.as_slice() {
+            [s] => tr!("« {nom} » existe déjà", nom = nom(s)),
+            v => tr!("{n} nom déjà pris|{n} noms déjà pris", n = v.len()),
+        };
+        let muet = self.pal.muted;
+        match self.question(ui, "conflits", &titre, false, &[tr!("Garder les deux"), tr!("Remplacer"), tr!("Ignorer"), tr!("Annuler")], |ui| {
+            if let Some([neuf, vieux]) = &detail {
+                egui::Grid::new("versions").num_columns(2).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+                    for (qui, quoi) in [(tr!("Nouveau"), neuf), (tr!("Actuel"), vieux)] {
+                        ui.label(RichText::new(qui).color(muet));
+                        ui.label(quoi);
+                        ui.end_row();
+                    }
+                });
+            } else if pris.len() > 1 {
+                for p in pris.iter().take(4) {
+                    ui.add(egui::Label::new(nom(p)).truncate());
+                }
+                if pris.len() > 4 {
+                    ui.label("…");
+                }
+            }
+            if dossiers {
+                ui.label(RichText::new(tr!("Les dossiers sont fusionnés")).color(muet));
+            }
+        }) {
+            Some(0) => self.repondre_conflit(Some(Conflit::Deux)),
+            Some(1) => self.repondre_conflit(Some(Conflit::Remplacer)),
+            Some(2) => self.repondre_conflit(Some(Conflit::Ignorer)),
+            Some(_) => self.repondre_conflit(None),
             None => {}
         }
     }

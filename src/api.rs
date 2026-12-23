@@ -282,7 +282,7 @@ impl App {
                 })
             })
             .collect();
-        let view = if self.s.space_map { "map" } else if self.s.grid { "grid" } else { "list" };
+        let view = if self.s.space_map { "map" } else if self.grille() { "grid" } else { "list" };
         json!({
             "id": self.id,
             "active": active,

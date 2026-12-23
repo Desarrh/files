@@ -2,21 +2,28 @@
 //! termine après 20 s sans écriture). Chaque passe garde un instantané git *avant* et *après*
 //! (arbres écrits avec un index temporaire, sans toucher à l'index, à la branche ni à l'historique),
 //! ce qui donne son diff cumulé exact et une restauration en bloc réversible.
+//! Les passes finies sont écrites dans un fichier commun à toutes les fenêtres : elles s'annulent
+//! encore après une fermeture (git garde leurs instantanés au moins deux semaines).
 use crate::app::Act;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use serde::{Deserialize, Serialize};
 
 /// Silence qui termine une passe.
 pub const QUIET: Duration = Duration::from_secs(20);
 /// Passes gardées en mémoire (toutes dépôts confondus).
 const MAX_BURSTS: usize = 40;
 
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Burst {
+    /// (propre à cette fenêtre)
+    #[serde(skip)]
     pub id: u64,
     pub root: PathBuf,
     pub start: SystemTime,
     pub end: SystemTime,
+    #[serde(skip, default = "Instant::now")]
     pub last: Instant,
     /// Chemin relatif (séparateur `/`) → nature nette du changement sur la passe.
     pub files: BTreeMap<String, Act>,
@@ -29,7 +36,16 @@ pub struct Burst {
     pub closed: bool,
     /// Après « Restaurer » : arbre pour « Rétablir ».
     pub undo: Option<String>,
+    #[serde(skip)]
     pub busy: bool,
+}
+
+/// Ce qui est écrit sur le disque.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Garde {
+    passes: Vec<Burst>,
+    bruts: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl Burst {
@@ -76,9 +92,75 @@ pub struct Bursts {
     /// Fichiers réécrits par une restauration : leurs événements ne forment pas une nouvelle passe.
     muted: HashMap<PathBuf, (HashSet<String>, Instant)>,
     next_id: u64,
+    /// Passes gardées d'une fois sur l'autre (`None` : en mémoire seulement).
+    fichier: Option<PathBuf>,
+    relu: bool,
 }
 
 impl Bursts {
+    pub fn nouveau(fichier: Option<PathBuf>) -> Self {
+        Bursts { fichier, ..Default::default() }
+    }
+
+    /// Passes des fois précédentes, lues une seule fois (à la première vue Dev).
+    pub fn relire(&mut self) {
+        if std::mem::replace(&mut self.relu, true) {
+            return;
+        }
+        let garde = self.lire();
+        for mut b in garde.passes {
+            self.next_id += 1;
+            b.id = self.next_id;
+            self.list.push_back(b);
+        }
+        for (r, v) in garde.bruts {
+            self.raw.entry(r).or_default().extend(v);
+        }
+    }
+
+    fn lire(&self) -> Garde {
+        self.fichier.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default()
+    }
+
+    /// La fenêtre se ferme : une passe en cours reste annulable.
+    pub fn fermer(&mut self) {
+        if self.list.iter().any(|b| b.open()) {
+            self.enregistrer();
+        }
+    }
+
+    /// Écrit les passes finies. Celles d'une autre fenêtre restent, sauf si c'est la même vue deux
+    /// fois (même dépôt, en même temps).
+    pub fn enregistrer(&mut self) {
+        let Some(f) = self.fichier.clone() else { return };
+        static UN_SEUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _un = UN_SEUL.lock();
+        self.relire();
+        let mut passes: Vec<Burst> = self.list.iter().filter(|b| b.before.is_some() && !b.files.is_empty()).cloned().map(|b| Burst { closed: true, ..b }).collect();
+        let garde = self.lire();
+        for b in garde.passes {
+            // (deux vraies passes d'un dépôt sont séparées d'au moins `QUIET`)
+            if !passes.iter().any(|n| n.root == b.root && n.start < b.end + QUIET && b.start < n.end + QUIET) {
+                passes.push(b);
+            }
+        }
+        passes.sort_by_key(|b| std::cmp::Reverse(b.end));
+        passes.truncate(MAX_BURSTS);
+        let mut bruts = garde.bruts;
+        for (r, v) in &self.raw {
+            bruts.entry(r.clone()).or_default().extend(v.iter().cloned());
+        }
+        bruts.retain(|r, v| !v.is_empty() && passes.iter().any(|b| b.root == *r));
+        if let Ok(v) = serde_json::to_vec(&Garde { passes, bruts }) {
+            let _ = f.parent().map(std::fs::create_dir_all);
+            // (d'abord à côté : une coupure ne laisse pas un fichier à moitié écrit)
+            let neuf = f.with_extension("neuf");
+            if std::fs::write(&neuf, v).is_ok() {
+                let _ = std::fs::rename(&neuf, &f);
+            }
+        }
+    }
+
     /// À appeler quand un dépôt devient actif : demande l'instantané de base une seule fois.
     pub fn watch_repo(&mut self, root: &Path) -> Option<SnapRequest> {
         if !self.asked.insert(root.to_path_buf()) {
@@ -216,6 +298,9 @@ impl Bursts {
             }
         }
         self.set_snapshot(root, snap.tree);
+        if matches!(why, SnapWhy::Close(_)) {
+            self.enregistrer();
+        }
         None
     }
 
@@ -262,5 +347,45 @@ impl Bursts {
     /// Instantané courant d'un dépôt.
     pub fn snapshot_of(&self, root: &Path) -> Option<String> {
         self.snaps.get(root).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn une_passe(b: &mut Bursts, racine: &Path, fichier: &str) {
+        b.set_snapshot(racine, "avant".into());
+        b.record(racine, fichier.into(), Act::Modified);
+        b.list[0].last -= QUIET;
+        let q = b.tick();
+        assert_eq!(q.len(), 1);
+        let snap = crate::git::Snap { tree: "apres".into(), raw: vec!["brut.bin".into()], ..Default::default() };
+        b.on_snapshot(racine, SnapWhy::Close(b.list[0].id), Ok(snap));
+    }
+
+    /// Files fermé puis rouvert : les passes sont là, une fois chacune, même vues par deux fenêtres.
+    #[test]
+    fn passes_gardees_apres_une_fermeture() {
+        let d = std::env::temp_dir().join(format!("files-passes-{}", std::process::id()));
+        let f = d.join("passes.json");
+        let (r1, r2) = (Path::new(r"C:\depot 1"), Path::new(r"C:\depot 2"));
+        let (mut a, mut b) = (Bursts::nouveau(Some(f.clone())), Bursts::nouveau(Some(f.clone())));
+        une_passe(&mut a, r1, "a.txt");
+        une_passe(&mut b, r1, "a.txt");
+        une_passe(&mut b, r2, "b.txt");
+        // une passe pas encore close quand la fenêtre se ferme
+        a.set_snapshot(r2, "avant 2".into());
+        a.record(r2, "c.txt".into(), Act::Created);
+        let plus_tard = SystemTime::now() + 2 * QUIET;
+        (a.list[0].start, a.list[0].end) = (plus_tard, plus_tard);
+        a.fermer();
+        let mut c = Bursts::nouveau(Some(f));
+        c.relire();
+        c.relire();
+        let vues: Vec<_> = c.list.iter().map(|b| (b.root.as_path(), b.files.keys().next().unwrap().as_str(), b.closed, b.before.as_deref())).collect();
+        assert_eq!(vues, [(r2, "c.txt", true, Some("avant 2")), (r2, "b.txt", true, Some("avant")), (r1, "a.txt", true, Some("avant"))]);
+        assert!(c.raw_of(r1).contains("brut.bin") && c.list[0].id != c.list[1].id);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

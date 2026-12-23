@@ -58,7 +58,7 @@ fn run_op(op: crate::ops::Op) -> (Vec<String>, Option<crate::ops::Undo>) {
     let ops = crate::ops::Ops::new(&ctx);
     ops.submit(op);
     loop {
-        if let crate::ops::OpEvent::Finished { errors, undo, .. } = ops.rx.recv_timeout(std::time::Duration::from_secs(20)).expect("opération trop longue") { return (errors, undo) }
+        if let crate::ops::OpEvent::Finished(f) = ops.rx.recv_timeout(std::time::Duration::from_secs(20)).expect("opération trop longue") { return (f.errors, f.undo) }
     }
 }
 
@@ -92,7 +92,7 @@ fn deplacement_puis_annulation() {
     assert!(err.is_empty(), "{err:?}");
     assert!(!f.exists() && d.join("dst").join("fichier.txt").exists());
     let Some(crate::ops::Undo::Moved(pairs)) = undo else { panic!("pas d'annulation") };
-    let (err, _) = run_op(crate::ops::Op::MoveBack(pairs));
+    let (err, _) = run_op(crate::ops::Op::Defaire { quoi: crate::ops::Undo::Moved(pairs), refaire: false });
     assert!(err.is_empty(), "{err:?}");
     assert!(f.exists() && !d.join("dst").join("fichier.txt").exists());
     let _ = std::fs::remove_dir_all(d);
@@ -108,7 +108,7 @@ fn copie_puis_annulation_corbeille() {
     assert!(err.is_empty(), "{err:?}");
     let Some(crate::ops::Undo::Created(created)) = undo else { panic!("pas d'annulation") };
     assert!(created[0].exists());
-    let (err, _) = run_op(crate::ops::Op::TrashForUndo(created.clone()));
+    let (err, _) = run_op(crate::ops::Op::Defaire { quoi: crate::ops::Undo::Created(created.clone()), refaire: false });
     assert!(err.is_empty(), "{err:?}");
     assert!(!created[0].exists() && f.exists());
     let _ = std::fs::remove_dir_all(d);
@@ -702,7 +702,7 @@ fn capture_recents() {
             if n == 0 {
                 app.s.global_index = true; // sans lancer le vrai index
                 app.recents_live = live.take().map(std::rc::Rc::new);
-                app.index = Some(crate::index::Index { data: ix.clone(), scanning: Default::default() });
+                app.index = Some(crate::index::Index { data: ix.clone(), scanning: Default::default(), reveil: crossbeam_channel::bounded(1).0 });
                 app.actions.push(crate::app::Action::Refresh);
             }
         },
@@ -950,7 +950,7 @@ fn renommage_en_lot_decale_et_annulation() {
     assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "C");
     assert!(!d.join("c.txt").exists());
     let Some(crate::ops::Undo::Moved(done)) = undo else { panic!("pas d'annulation") };
-    let (err, _) = run_op(crate::ops::Op::MoveBack(done));
+    let (err, _) = run_op(crate::ops::Op::Defaire { quoi: crate::ops::Undo::Moved(done), refaire: false });
     assert!(err.is_empty(), "annulation : {err:?}");
     assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "B");
     assert_eq!(std::fs::read_to_string(d.join("c.txt")).unwrap(), "C");
@@ -987,7 +987,7 @@ fn suppression_et_restauration() {
     assert!(err.is_empty(), "{err:?}");
     assert!(!f.exists());
     let Some(crate::ops::Undo::Trashed { paths, at }) = undo else { panic!("pas d'annulation") };
-    let (err, _) = run_op(crate::ops::Op::Restore { paths, since: at });
+    let (err, _) = run_op(crate::ops::Op::Defaire { quoi: crate::ops::Undo::Trashed { paths, at }, refaire: false });
     assert!(err.is_empty(), "{err:?}");
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "c");
     let _ = std::fs::remove_dir_all(&d);
@@ -2849,7 +2849,7 @@ fn seq_vault() {
             if s.une_fois("prepare", Some(0)) {
                 coffre::fermer();
                 app.coffre.chemin = chemin.clone();
-                app.tabs[0].selected = choisis.iter().cloned().collect();
+                *app.tabs[0].selected = choisis.iter().cloned().collect();
                 app.tabs[0].cursor = Some(choisis[1].clone());
             }
             if s.une_fois("survol-coffre", Some(350)) {

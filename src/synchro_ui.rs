@@ -229,8 +229,7 @@ impl App {
         if !synchro::shared_in_repo(&f.ignores, &rel) {
             return None;
         }
-        let prefix = format!("{rel}/");
-        if f.busy.contains(&rel) || f.busy.iter().any(|b| b.starts_with(&prefix)) {
+        if f.busy.contains(&rel) || f.busy_dossiers.contains(&rel) {
             return Some((Icon::Refresh, p.live));
         }
         Some((Icon::Check, p.add))

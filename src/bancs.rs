@@ -67,8 +67,8 @@ fn faire(op: Op) -> f32 {
     let t = Instant::now();
     ops.submit(op);
     loop {
-        if let OpEvent::Finished { errors, .. } = ops.rx.recv_timeout(Duration::from_secs(300)).unwrap() {
-            assert!(errors.is_empty(), "{errors:?}");
+        if let OpEvent::Finished(f) = ops.rx.recv_timeout(Duration::from_secs(300)).unwrap() {
+            assert!(f.errors.is_empty(), "{:?}", f.errors);
             return t.elapsed().as_secs_f32();
         }
     }
@@ -170,6 +170,9 @@ fn banc_vignettes() {
     crate::app::app_name();
     let ctx = egui::Context::default();
     let mut t = crate::thumbs::Thumbs::new(&ctx);
+    // (les pixels des textures vivent dans le moteur de rendu, comme dans l'appli)
+    let mut rendu = egui_software_backend::EguiSoftwareRender::new(egui_software_backend::ColorFieldOrder::Bgra);
+    let mut px = vec![[0u8; 4]; 64 * 64];
     let (avant, mut max, mut redemandees) = (memoire(), 0, 0);
     let mut vues = std::collections::HashSet::new();
     for tour in 0..2 {
@@ -182,6 +185,7 @@ fn banc_vignettes() {
                 let mut out = ctx.run_ui(Default::default(), |_| {
                     t.poll(&ctx);
                 });
+                rendu.render(&mut egui_software_backend::BufferMutRef::new(&mut px[..], 64, 64), &[], &out.textures_delta, 1.0);
                 out.textures_delta.clear();
                 let pretes = ids.iter().filter(|p| t.get(p, 320).is_some()).count();
                 if debut.elapsed().as_millis() < 2 {
