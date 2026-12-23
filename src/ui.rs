@@ -358,13 +358,15 @@ impl App {
                         let fill = if active { voile } else if hovered { p.hover_bg } else { Color32::TRANSPARENT };
                         ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
                         let ic = if crate::recents::is_recents(&t.path) { Icon::Clock } else { Icon::Folder };
-                        paint_icon(ui, pos2(rect.left() + 18.0, rect.center().y), 15.0, ic, if active { p.accent } else { p.text });
+                        // (disque débranché, dossier disparu : grisé, il revient avec lui)
+                        let texte = if t.error.is_some() { p.muted } else { p.text };
+                        paint_icon(ui, pos2(rect.left() + 18.0, rect.center().y), 15.0, ic, if active && t.error.is_none() { p.accent } else { texte });
                         let mut text_max = rect.width() - 58.0;
                         if t.has_live() {
                             ui.painter().circle_filled(pos2(rect.right() - 36.0, rect.center().y), 3.5, p.live);
                             text_max -= 14.0;
                         }
-                        paint_text_left(ui, rect, rect.left() + 32.0, &title, if active { font_on.clone() } else { font.clone() }, p.text, text_max);
+                        paint_text_left(ui, rect, rect.left() + 32.0, &title, if active { font_on.clone() } else { font.clone() }, texte, text_max);
                         // Bouton fermer : enregistré APRÈS l'onglet pour être au-dessus et recevoir le clic.
                         if can_close {
                             let xr = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(22.0, 22.0));
