@@ -1,7 +1,7 @@
 # Explorateur — stack technique (document de référence)
 
 Doc de référence du projet. La présentation publique (en anglais, avec les performances) est dans [README.md](README.md).
-Tout ce qui suit est relevé dans le code de `main` (version 0.22.1). Rapports de relecture (EGM) dans `egm/`,
+Tout ce qui suit est relevé dans le code de `main` (version 0.22.2). Rapports de relecture (EGM) dans `egm/`,
 hors dépôt.
 
 ## 1. But et direction
@@ -549,6 +549,11 @@ les commits. Dépôt public `Desarrh/explorateur`.
   le sien (`join`, emplacement au choix ; refusé dans un dépôt Git, l'offre n'apportant pas les règles d'exclusion).
   Une à la fois, vues par appareil et dossier (`SyncState::dismissed`, session). « En attente de … » tant que personne
   n'a accepté : `remoteState` reste souvent `unknown`, c'est l'absence dans `remoteSequence` qui le dit.
+- **Reste à envoyer** : une question `completion` par dossier et par appareil, relié ou non (`Folder::retards`) →
+  « Envoi à PC-B · 29 Go restants », « PC-B hors ligne · 29 Go à envoyer » (forme courte si la barre est étroite). Les
+  listes de fichiers (2 000 au plus) sont gardées par `synchro::Suivi` : relues si elles ont changé, un vingtième du
+  temps au plus. Liste incomplète (`partiel`) : pas de pastille plutôt qu'une coche fausse. Mesuré pendant un envoi de
+  20 000 fichiers : 134 à 146 ms par relecture de l'état avant, 28 à 33 ms après.
 - **Synchro de dossiers entre PC** (« un OneDrive maison », menu ⋯) : Syncthing piloté (`synchro.rs`), toujours en
   marche (survit à la fermeture, redémarre seul, relancé à l'ouverture de session et par l'explorateur s'il est
   arrêté, se met à jour seul). Config créée avec statistiques d'usage refusées, rapports de plantage coupés,

@@ -426,6 +426,16 @@ Demande refusée = Request declined
 Dossier proposé = Shared folder
 Répondre = Respond
 En attente de {appareil} = Waiting for {appareil}
+{n} PC = {n} PCs
+Envoi à {appareil} = Sending to {appareil}
+Envoi à {appareil} · {taille} restants = Sending to {appareil} · {taille} left
+{appareil} hors ligne · {taille} à envoyer = {appareil} offline · {taille} to send
+{appareil} hors ligne · pas à jour = {appareil} offline · not up to date
+Envoi · {taille} restants = Sending · {taille} left
+{taille} restants = {taille} left
+{taille} à envoyer = {taille} to send
+{appareil} hors ligne · {taille} = {appareil} offline · {taille}
+Pas à jour = Not up to date
 Dossier déjà présent : les contenus seront réunis = Folder already exists: contents will be merged
 Dépôt Git : rejoins-le avec un code d’invitation = Git repository: join it with an invitation code
 

@@ -284,6 +284,10 @@ pub fn parse_response(buf: &[u8]) -> Result<(u16, &[u8]), String> {
     Ok((code, &buf[end + 4..]))
 }
 
+/// Octets lus à Syncthing (mesures).
+#[cfg(test)]
+pub static LUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Réglage refusé parce que `config.xml` n'a pas pu être remplacé ?
 pub fn config_pas_enregistree(path: &str, erreur: &str) -> bool {
     path.starts_with("/rest/config") && erreur.contains("config.xml: ")
@@ -317,6 +321,8 @@ impl Api {
         s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).map_err(|e| tr!("Syncthing : {e}", e = e))?;
+        #[cfg(test)]
+        LUS.fetch_add(buf.len() as u64, Ordering::Relaxed);
         let (code, data) = parse_response(&buf)?;
         if !(200..300).contains(&code) {
             let msg = String::from_utf8_lossy(data).trim().to_string();
@@ -474,6 +480,19 @@ pub struct Folder {
     pub ignores: Vec<String>,
     /// Appareils qui n'ont pas encore accepté ce dossier.
     pub waiting: Vec<String>,
+    /// Appareils à qui il manque des fichiers.
+    pub retards: Vec<Retard>,
+    /// `busy` ne dit pas tout (trop de fichiers, ou liste d'il y a un instant) : un fichier qui n'y
+    /// est pas n'est pas forcément à jour.
+    pub partiel: bool,
+}
+
+/// Ce qu'un appareil n'a pas encore d'un dossier.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Retard {
+    pub device: String,
+    pub connected: bool,
+    pub bytes: u64,
 }
 
 impl Folder {
@@ -535,13 +554,44 @@ impl Snapshot {
     }
 }
 
-fn names(v: &Value, keys: &[&str], out: &mut HashSet<String>) {
-    for k in keys {
-        for it in v[*k].as_array().into_iter().flatten() {
-            if let Some(n) = it["name"].as_str() {
-                out.insert(n.replace('\\', "/").to_lowercase());
+/// Fichiers rendus au plus par Syncthing dans une liste.
+const LISTE: usize = 2000;
+
+/// Listes de fichiers en attente (`need`, `remoteneed`) déjà lues. Sur un gros dossier, une liste
+/// coûte cher (0,1 s et 1,4 Mo pour 50 000 fichiers) et change à chaque événement : relue seulement
+/// si elle a changé, et pas plus d'un vingtième du temps.
+#[derive(Default)]
+pub struct Suivi {
+    listes: HashMap<String, Liste>,
+    /// Une liste d'il y a un instant a servi : à relire bientôt.
+    pub a_relire: bool,
+}
+
+struct Liste {
+    cle: [u64; 5],
+    noms: HashSet<String>,
+    /// Elle disait tout.
+    entiere: bool,
+    lue: Instant,
+    cout: Duration,
+}
+
+impl Suivi {
+    /// Ajoute à `busy` les fichiers de la liste `path`. Faux : elle ne dit pas tout.
+    fn ajouter(&mut self, api: &Api, path: String, champs: &[&str], cle: [u64; 5], busy: &mut HashSet<String>) -> bool {
+        let connue = self.listes.get(&path);
+        if connue.is_none_or(|l| l.cle != cle && l.lue.elapsed() >= l.cout * 20) {
+            let lue = Instant::now();
+            if let Ok(v) = api.get(&format!("{path}&perpage={LISTE}")) {
+                let tous = || champs.iter().flat_map(|k| v[*k].as_array().into_iter().flatten());
+                let noms = tous().filter_map(|i| i["name"].as_str()).map(|n| n.replace('\\', "/").to_lowercase()).collect();
+                self.listes.insert(path.clone(), Liste { cle, noms, entiere: tous().count() < LISTE, lue, cout: lue.elapsed() });
             }
         }
+        let Some(l) = self.listes.get(&path) else { return false };
+        busy.extend(l.noms.iter().cloned());
+        self.a_relire |= l.cle != cle;
+        l.entiere && l.cle == cle
     }
 }
 
@@ -569,7 +619,14 @@ pub fn a_accepte(etat: &str, db: &Value, device: &str) -> bool {
 }
 
 /// Lit tout l'état utile (une quinzaine d'appels locaux, quelques ms).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
+    snapshot_suivi(api, &mut Suivi::default())
+}
+
+/// Comme `snapshot`, sans relire ce qui n'a pas changé depuis l'appel d'avant.
+pub fn snapshot_suivi(api: &Api, suivi: &mut Suivi) -> Result<Snapshot, String> {
+    suivi.a_relire = false;
     let st = api.get("/rest/system/status")?;
     let my_id = st["myID"].as_str().unwrap_or("").to_string();
     let cfg = api.get("/rest/config")?;
@@ -591,22 +648,25 @@ pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
             f["devices"].as_array().into_iter().flatten().filter_map(|d| d["deviceID"].as_str()).filter(|d| *d != my_id).map(String::from).collect();
         let q = enc(&id);
         let db = api.get(&format!("/rest/db/status?folder={q}")).unwrap_or(Value::Null);
-        let mut busy = HashSet::new();
-        if db["needFiles"].as_u64().unwrap_or(0) > 0 {
-            if let Ok(n) = api.get(&format!("/rest/db/need?folder={q}&perpage=2000")) {
-                names(&n, &["progress", "queued", "rest"], &mut busy);
-            }
+        let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+        let (mut busy, mut partiel) = (HashSet::new(), false);
+        if n(&db, "needFiles") > 0 {
+            let cle = [n(&db, "needFiles"), n(&db, "needBytes"), n(&db, "sequence"), 0, 0];
+            partiel |= !suivi.ajouter(api, format!("/rest/db/need?folder={q}"), &["progress", "queued", "rest"], cle, &mut busy);
         }
-        let mut waiting = Vec::new();
+        // Une question par appareil, relié ou non : a-t-il accepté, et que lui manque-t-il ?
+        let (mut waiting, mut retards) = (Vec::new(), Vec::new());
         for d in &devices {
-            let etat = if connected(d) { api.get(&format!("/rest/db/completion?folder={q}&device={}", enc(d))).unwrap_or(Value::Null) } else { Value::Null };
-            if !a_accepte(etat["remoteState"].as_str().unwrap_or(""), &db, d) {
+            let de = format!("folder={q}&device={}", enc(d));
+            let c = api.get(&format!("/rest/db/completion?{de}")).unwrap_or(Value::Null);
+            if !a_accepte(c["remoteState"].as_str().unwrap_or(""), &db, d) {
                 waiting.push(d.clone());
+                continue;
             }
-        }
-        for d in devices.iter().filter(|d| connected(d) && !waiting.contains(d)) {
-            if let Ok(n) = api.get(&format!("/rest/db/remoteneed?folder={q}&device={}&perpage=2000", enc(d))) {
-                names(&n, &["files"], &mut busy);
+            let cle = [n(&c, "needItems"), n(&c, "needDeletes"), n(&c, "needBytes"), n(&c, "sequence"), n(&db, "sequence")];
+            if cle[0] + cle[1] > 0 {
+                retards.push(Retard { device: d.clone(), connected: connected(d), bytes: cle[2] });
+                partiel |= !suivi.ajouter(api, format!("/rest/db/remoteneed?{de}"), &["files"], cle, &mut busy);
             }
         }
         let ignores = api
@@ -626,6 +686,8 @@ pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
             busy,
             ignores,
             waiting,
+            retards,
+            partiel,
             id,
         });
     }
@@ -1405,8 +1467,10 @@ fn watch(dir: &Path, net: Net, tx: &Sender<Msg>, stop: &AtomicBool, ctx: &egui::
     send(Msg::Ready);
     let mut since = 0u64;
     let mut fails = 0u32;
+    let mut suivi = Suivi::default();
     while !stop.load(Ordering::Relaxed) {
-        let folders: HashMap<String, PathBuf> = match snapshot(&api) {
+        let debut = Instant::now();
+        let folders: HashMap<String, PathBuf> = match snapshot_suivi(&api, &mut suivi) {
             Ok(s) => {
                 fails = 0;
                 let f = s.folders.iter().map(|f| (f.id.clone(), f.path.clone())).collect();
@@ -1427,7 +1491,9 @@ fn watch(dir: &Path, net: Net, tx: &Sender<Msg>, stop: &AtomicBool, ctx: &egui::
             }
         };
         // Attente longue du prochain événement utile (55 s au plus), puis petite pause pour grouper.
-        let path = format!("/rest/events?since={since}&timeout=55&events={EVENTS}");
+        // (au plus un cinquième du temps à relire l'état, même pendant un gros envoi)
+        let pause = (debut.elapsed() * 4).clamp(Duration::from_millis(300), Duration::from_secs(3));
+        let path = format!("/rest/events?since={since}&timeout={}&events={EVENTS}", if suivi.a_relire { 5 } else { 55 });
         match api.call("GET", &path, None, Duration::from_secs(70)) {
             Ok(v) => {
                 let first = since == 0;
@@ -1446,7 +1512,7 @@ fn watch(dir: &Path, net: Net, tx: &Sender<Msg>, stop: &AtomicBool, ctx: &egui::
                         send(m);
                     }
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(pause);
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_secs(2));

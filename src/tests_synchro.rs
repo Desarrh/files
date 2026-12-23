@@ -17,13 +17,13 @@ impl Drop for Arret {
 }
 
 /// Appli sans fenêtre : on lit ses textes et on clique ses boutons.
-struct Ecran {
+pub struct Ecran {
     ctx: egui::Context,
-    app: App,
+    pub app: App,
 }
 
 impl Ecran {
-    fn neuf(onglet: &Path) -> Ecran {
+    pub fn neuf(onglet: &Path) -> Ecran {
         unsafe { std::env::set_var("SOCLE_TEST", "1") };
         std::fs::create_dir_all(onglet).unwrap();
         let ctx = egui::Context::default();
@@ -62,7 +62,7 @@ impl Ecran {
         self.image(vec![]).into_iter().map(|t| t.0).collect()
     }
 
-    fn voit(&mut self, t: &str) -> bool {
+    pub fn voit(&mut self, t: &str) -> bool {
         self.textes().iter().any(|x| x.contains(t))
     }
 
@@ -288,6 +288,204 @@ fn synchro_en_attente_de_l_autre() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Ce qu'il reste à envoyer se voit, relié ou non ; jamais de coche sur ce qui n'est pas parti.
+#[test]
+fn synchro_reste_a_envoyer() {
+    let d = tmpdir("envoi");
+    let mut e = Ecran::neuf(&d);
+    let mut s = etat(&d);
+    s.folders.truncate(1);
+    s.devices.push(Device { id: "MAXMAXM-A".into(), name: "PC-Max".into(), connected: true });
+    s.folders[0].devices.push("MAXMAXM-A".into());
+    let retard = |qui: &str, relie: bool, octets: u64| Retard { device: qui.into(), connected: relie, bytes: octets };
+    let (go, max) = (1u64 << 30, "MAXMAXM-A");
+    let mut dit = |retards: Vec<Retard>, busy: &[&str], partiel: bool| {
+        let f = &mut s.folders[0];
+        (f.retards, f.partiel) = (retards, partiel);
+        f.busy = busy.iter().map(|b| b.to_string()).collect();
+        f.busy_dossiers = dossiers_de(&f.busy);
+        e.app.sync.snap = Some(s.clone());
+        // en entier dans l'état ; à l'écran, la forme la plus complète qui tient
+        let etats = crate::synchro_ui::label_state(&s.folders[0], 2, &s).0;
+        let v = e.textes();
+        let i = v.iter().position(|t| t == "Photos").unwrap();
+        assert!(etats.contains(&v[i + 1]), "{} : {etats:?}", v[i + 1]);
+        let icone = |f: &str| e.app.sync_badge(&d.join("Photos").join(f)).map(|b| b.0);
+        (etats[0].clone(), icone("a.jpg"), icone("b.jpg"), icone("ete"))
+    };
+    use socle::icons::Icon::*;
+    assert_eq!(dit(vec![], &[], false), ("À jour · 2 PC connectés".into(), Some(Check), Some(Check), Some(Check)));
+    assert_eq!(dit(vec![retard(LINA, true, 29 * go)], &["a.jpg", "ete/c.jpg"], false), ("Envoi à PC-Lina · 29 Go restants".into(), Some(Refresh), Some(Check), Some(Refresh)));
+    assert_eq!(dit(vec![retard(LINA, true, 9 * go), retard(max, true, 20 * go)], &["a.jpg"], true), ("Envoi à 2 PC · 29 Go restants".into(), Some(Refresh), None, None), "liste incomplète : pas de coche");
+    assert_eq!(dit(vec![retard(LINA, true, 0)], &["a.jpg"], false).0, "Envoi à PC-Lina", "seulement des noms ou des suppressions");
+    // hors ligne : dit, sans faire croire que ça avance
+    assert_eq!(dit(vec![retard(max, false, 29 * go)], &["a.jpg"], false), ("PC-Max hors ligne · 29 Go à envoyer".into(), Some(Clock), Some(Check), Some(Check)));
+    assert_eq!(dit(vec![retard(LINA, false, go), retard(max, false, go)], &[], false).0, "2 PC hors ligne · 2,0 Go à envoyer");
+    assert_eq!(dit(vec![retard(max, false, 0)], &[], false).0, "PC-Max hors ligne · pas à jour");
+    assert_eq!(dit(vec![retard(max, false, go), retard(LINA, true, 2 * go)], &[], false).0, "Envoi à PC-Lina · 2,0 Go restants", "ce qui avance d'abord");
+    // pas la place (nom long) : le chiffre reste, le nom est au survol
+    s.devices[1].name = "PC-DU-SALON-DE-MAX-ET-LINA".into();
+    for (relie, court) in [(true, "Envoi · 29 Go restants"), (false, "29 Go à envoyer")] {
+        s.folders[0].retards = vec![Retard { device: max.into(), connected: relie, bytes: 29 * go }];
+        e.app.sync.snap = Some(s.clone());
+        assert!(e.textes().iter().any(|t| t == court), "{court}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Deux Syncthing sur 127.0.0.1, reliés ; `d` partagé par A, et chez B dans `chez-b`.
+struct Paire {
+    root: PathBuf,
+    a: Api,
+    b: Api,
+    dirs: [(PathBuf, u16); 2],
+    dossier: String,
+    _arret: Arret,
+}
+
+fn jusque(quoi: &str, secs: u64, f: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed().as_secs() < secs, "délai dépassé : {quoi}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+impl Paire {
+    /// `fichiers` : créés avant le partage. `plein` : B n'a pas de place, tout reste à envoyer.
+    fn neuve(nom: &str, fichiers: usize, octets: usize, plein: bool) -> Paire {
+        let src = PathBuf::from(std::env::var("SYNCTHING_EXE").expect("SYNCTHING_EXE"));
+        let root = tmpdir(nom);
+        let dirs = ["a", "b"].map(|n| (root.join(n), free_port()));
+        let [a, b] = dirs.clone().map(|(d, p)| {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::copy(&src, exe_in(&d)).unwrap();
+            ensure_running(&d, Net::Loopback(p)).unwrap()
+        });
+        let _arret = Arret([a.clone(), b.clone()]);
+        let (ida, idb) = (snapshot(&a).unwrap().my_id, snapshot(&b).unwrap().my_id);
+        let d = root.join("d");
+        for i in 0..fichiers {
+            let s = d.join(format!("s{:03}", i / 500));
+            if i % 500 == 0 {
+                std::fs::create_dir_all(&s).unwrap();
+            }
+            std::fs::write(s.join(format!("f{i:06}.bin")), vec![(i % 251) as u8; octets + i % 7]).unwrap();
+        }
+        let dossier = add_folder(&a, &d, &[]).unwrap();
+        let inv = Invite { d: ida, n: "A".into(), f: dossier.clone(), l: "d".into(), e: now() + 600, i: vec![] };
+        join(&b, &inv, &root.join("chez-b"), &[format!("tcp://127.0.0.1:{}", dirs[0].1)]).unwrap();
+        let p = Paire { root, a, b, dirs, dossier, _arret };
+        p.place(!plein);
+        share(&p.a, &p.dossier, &idb, "B").unwrap();
+        p
+    }
+
+    /// B a de la place, ou non.
+    fn place(&self, oui: bool) {
+        let v = serde_json::json!({ "minDiskFree": { "value": if oui { 0 } else { 100 }, "unit": "%" } });
+        self.b.send("PATCH", &format!("/rest/config/folders/{}", enc(&self.dossier)), &v).unwrap();
+    }
+
+    fn relire(&self, api: &Api) {
+        api.call("POST", &format!("/rest/db/scan?folder={}", enc(&self.dossier)), None, Duration::from_secs(60)).unwrap();
+    }
+
+    fn vu_de_a(&self) -> Folder {
+        snapshot(&self.a).unwrap().folders.remove(0)
+    }
+}
+
+/// « Envoi à… » avec de vrais Syncthing : plus de 2 000 fichiers, B hors ligne, fichier ignoré chez B.
+/// `SYNCTHING_EXE=… cargo test synchro_envoi_bout_en_bout -- --ignored`
+#[test]
+#[ignore]
+fn synchro_envoi_bout_en_bout() {
+    use socle::icons::Icon::*;
+    let p = Paire::neuve("envoi-reel", 2600, 4000, true);
+    jusque("B sait ce qui lui manque", 120, || p.vu_de_a().retards.first().is_some_and(|r| r.bytes > 10_000_000));
+    let mut ea = Ecran::relie(&p.root.join("ecran"), &p.dirs[0].0, p.dirs[0].1);
+    println!("A dit : {}", ea.attendre("Envoi à B · "));
+    let icone = |e: &Ecran, i: usize| e.app.sync_badge(&p.root.join("d").join(format!("s{:03}", i / 500)).join(format!("f{i:06}.bin"))).map(|b| b.0);
+    let compte = |e: &Ecran, x| (0..2600).filter(|i| icone(e, *i) == x).count();
+    println!("pastilles : {} en cours, {} sans, {} coches", compte(&ea, Some(Refresh)), compte(&ea, None), compte(&ea, Some(Check)));
+    assert_eq!((compte(&ea, Some(Check)), compte(&ea, Some(Refresh)) >= 1900, compte(&ea, None) > 0), (0, true, true), "rien n'est parti : aucune coche");
+    p.place(true);
+    println!("puis : {}", ea.attendre("À jour · 1 PC connecté"));
+    assert_eq!(compte(&ea, Some(Check)), 2600);
+    // B ignore un fichier : ce n'est pas un retard, à jour quand même
+    set_ignored(&p.b, &p.dossier, "ignore", true).unwrap();
+    std::fs::create_dir_all(p.root.join("d").join("ignore")).unwrap();
+    std::fs::write(p.root.join("d").join("ignore").join("x.bin"), vec![1u8; 300_000]).unwrap();
+    std::fs::write(p.root.join("d").join("suivi.txt"), "x").unwrap();
+    p.relire(&p.a);
+    jusque("fichier suivi chez B", 60, || p.root.join("chez-b").join("suivi.txt").exists());
+    std::thread::sleep(Duration::from_secs(5));
+    println!("B ignore un fichier : {:?}", p.vu_de_a().retards);
+    assert!(!p.root.join("chez-b").join("ignore").exists());
+    assert_eq!(p.vu_de_a().retards, []);
+    ea.attendre("À jour · 1 PC connecté");
+    // B hors ligne
+    shutdown(&p.b);
+    println!("puis : {}", ea.attendre("À jour · aucun PC connecté"));
+    std::fs::write(p.root.join("d").join("neuf.bin"), vec![3u8; 3 << 20]).unwrap();
+    p.relire(&p.a);
+    println!("puis : {}", ea.attendre("B hors ligne · 3,0 Mo à envoyer"));
+    assert_eq!(ea.app.sync_badge(&p.root.join("d").join("neuf.bin")).unwrap().0, Clock);
+    assert_eq!(icone(&ea, 0), Some(Check));
+    ensure_running(&p.dirs[1].0, Net::Loopback(p.dirs[1].1)).unwrap();
+    println!("puis : {}", ea.attendre("À jour · 1 PC connecté"));
+    assert!(p.root.join("chez-b").join("neuf.bin").exists());
+    drop(ea);
+    shutdown(&p.a);
+    shutdown(&p.b);
+    jusque("arrêtés", 20, || !p.a.is_up() && !p.b.is_up());
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&p.root);
+}
+
+/// Coût du suivi pendant un gros envoi, relu à neuf à chaque fois (avant) ou non (après).
+/// `SYNCTHING_EXE=… [FICHIERS=20000] cargo test synchro_gros_envoi -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn synchro_gros_envoi() {
+    let n: usize = std::env::var("FICHIERS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let p = Paire::neuve("gros-envoi", n, 2000, true);
+    let t = Instant::now();
+    jusque("B sait ce qui lui manque", 1500, || p.a.get(&format!("/rest/db/completion?folder={}&device={}", p.dossier, snapshot(&p.b).unwrap().my_id)).unwrap()["needItems"].as_u64().unwrap() >= n as u64);
+    println!("{n} fichiers prêts en {:.0} s", t.elapsed().as_secs_f32());
+    // envoi lent : le reste change sans arrêt
+    p.b.send("PATCH", "/rest/config/options", &serde_json::json!({ "maxRecvKbps": 600, "limitBandwidthInLan": true })).unwrap();
+    p.place(true);
+    jusque("l'envoi avance", 120, || p.vu_de_a().retards.first().is_some_and(|r| r.bytes < (n as u64 - 100) * 2000));
+    for tour in 0..2 {
+        for (nom, garde) in [("avant", false), ("après", true)] {
+            let (mut suivi, debut, lus) = (Suivi::default(), Instant::now(), LUS.load(std::sync::atomic::Ordering::Relaxed));
+            let (mut temps, mut pires) = (Duration::ZERO, vec![]);
+            while debut.elapsed().as_secs() < 12 {
+                if !garde {
+                    suivi = Suivi::default();
+                }
+                let t = Instant::now();
+                let f = snapshot_suivi(&p.a, &mut suivi).unwrap().folders.remove(0);
+                assert!(f.retards.len() == 1 && f.partiel, "l'envoi doit durer");
+                temps += t.elapsed();
+                pires.push(t.elapsed());
+                std::thread::sleep(if garde { (t.elapsed() * 4).clamp(Duration::from_millis(300), Duration::from_secs(3)) } else { Duration::from_millis(300) });
+            }
+            pires.sort();
+            let mo = (LUS.load(std::sync::atomic::Ordering::Relaxed) - lus) as f32 / 1048576.0;
+            println!("{nom} {tour} : {} lectures en 12 s, médiane {} ms, pire {} ms, {:.0} % du temps, {mo:.1} Mo", pires.len(), pires[pires.len() / 2].as_millis(), pires.last().unwrap().as_millis(), temps.as_secs_f32() / 12.0 * 100.0);
+        }
+    }
+    let root = p.root.clone();
+    shutdown(&p.a);
+    shutdown(&p.b);
+    jusque("arrêtés", 30, || !p.a.is_up() && !p.b.is_up());
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Suite de `synchro_bout_en_bout` : A et B partagent déjà `premier`. Tout passe par l'interface de
 /// chacun, comme en vrai ; rien n'est accepté sans un clic.
 pub fn entre_pc_relies(a: &Api, b: &Api, (da, pa): (&Path, u16), (db, pb): (&Path, u16), premier: &str, root: &Path) {
@@ -398,7 +596,7 @@ fn capture_synchro_demandes() {
         std::fs::create_dir_all(base.join(f).parent().unwrap()).unwrap();
         std::fs::write(base.join(f), vec![b'x'; 24_000]).unwrap();
     }
-    for (vue, sombre) in ["rejoindre", "recevoir", "attente"].into_iter().flat_map(|v| [(v, false), (v, true)]) {
+    for (vue, sombre) in ["rejoindre", "recevoir", "attente", "envoi"].into_iter().flat_map(|v| [(v, false), (v, true)]) {
         for (nom, w, h) in [("", 1000usize, 640usize), ("-etroit", crate::MIN_W as usize, 560)] {
             let mut s = Settings { tabs: vec![base.join("Vacances")], dark: Some(sombre), sync: true, global_index: false, quick_custom: Some(vec![]), ..Default::default() };
             if sombre {
@@ -414,6 +612,13 @@ fn capture_synchro_demandes() {
                     match vue {
                         "rejoindre" => e.offers = vec![offre("vacances", "Vacances")],
                         "recevoir" => e.offers = vec![offre("recettes", "Recettes")],
+                        "envoi" => {
+                            e.devices.push(Device { id: "MAX".into(), name: "PC-Max".into(), connected: false });
+                            let retard = |qui: &str, relie, bytes| vec![Retard { device: qui.into(), connected: relie, bytes }];
+                            (e.folders[0].devices, e.folders[0].retards) = (vec!["MAX".into()], retard("MAX", false, 1_300_000_000));
+                            (e.folders[1].devices, e.folders[1].retards) = (vec![LINA.into()], retard(LINA, true, 31_000_000_000));
+                            e.folders[1].busy = ["budget.xlsx".to_string(), "itineraire.md".to_string()].into();
+                        }
                         _ => (e.folders[1].devices, e.folders[1].waiting) = (vec![LINA.into()], vec![LINA.into()]),
                     }
                     app.sync.snap = Some(e);

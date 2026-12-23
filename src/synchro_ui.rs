@@ -76,31 +76,53 @@ pub struct Place {
     refus: bool,
 }
 
-fn label_state(f: &synchro::Folder, online: usize, snap: &synchro::Snapshot) -> (String, bool) {
-    let busy = f.need_files > 0 || matches!(f.state.as_str(), "syncing" | "sync-preparing" | "scanning" | "sync-waiting" | "scan-waiting");
+/// État d'un dossier : texte, du plus complet au plus court (selon la place), et icône.
+pub fn label_state(f: &synchro::Folder, online: usize, snap: &synchro::Snapshot) -> (Vec<String>, Icon) {
+    let seul = |t: &str, i: Icon| (vec![t.to_string()], i);
     if !f.error.is_empty() || f.state == "error" {
-        return (tr!("Erreur : {e}", e = if f.error.is_empty() { tr!("voir Syncthing") } else { f.error.as_str() }), false);
+        return seul(&tr!("Erreur : {e}", e = if f.error.is_empty() { tr!("voir Syncthing") } else { f.error.as_str() }), Icon::Warning);
     }
     if f.state == "paused" {
-        return (tr!("En pause").into(), false);
+        return seul(tr!("En pause"), Icon::Check);
     }
-    if busy {
-        if f.need_bytes > 0 {
-            return (tr!("Synchronisation… · {taille} restants", taille = crate::fsx::human_size(f.need_bytes)), true);
-        }
-        return (tr!("Synchronisation…").into(), true);
+    if f.need_bytes > 0 {
+        let t = crate::fsx::human_size(f.need_bytes);
+        return (vec![tr!("Synchronisation… · {taille} restants", taille = t), tr!("{taille} restants", taille = t)], Icon::Refresh);
+    }
+    // Ce qui part passe avant une simple relecture du dossier (« scanning »).
+    let (relies, absents): (Vec<&synchro::Retard>, Vec<_>) = f.retards.iter().partition(|r| r.connected);
+    let qui = |l: &[&synchro::Retard]| if let [r] = l { snap.device_name(&r.device) } else { tr!("{n} PC", n = l.len()) };
+    let taille = |l: &[&synchro::Retard]| Some(l.iter().map(|r| r.bytes).sum()).filter(|t| *t > 0).map(crate::fsx::human_size);
+    if !relies.is_empty() {
+        let q = qui(&relies);
+        let v = match taille(&relies) {
+            Some(t) => vec![tr!("Envoi à {appareil} · {taille} restants", appareil = q, taille = t), tr!("Envoi · {taille} restants", taille = t)],
+            None => vec![tr!("Envoi à {appareil}", appareil = q)],
+        };
+        return (v, Icon::Refresh);
+    }
+    if f.need_files > 0 || matches!(f.state.as_str(), "syncing" | "sync-preparing" | "scanning" | "sync-waiting" | "scan-waiting") {
+        return seul(tr!("Synchronisation…"), Icon::Refresh);
+    }
+    if !absents.is_empty() {
+        let q = qui(&absents);
+        let v = match taille(&absents) {
+            Some(t) => vec![tr!("{appareil} hors ligne · {taille} à envoyer", appareil = q, taille = t), tr!("{appareil} hors ligne · {taille}", appareil = q, taille = t), tr!("{taille} à envoyer", taille = t)],
+            None => vec![tr!("{appareil} hors ligne · pas à jour", appareil = q), tr!("Pas à jour").into()],
+        };
+        return (v, Icon::Clock);
     }
     if f.devices.is_empty() {
-        return (tr!("Prêt").into(), false);
+        return seul(tr!("Prêt"), Icon::Check);
     }
     if f.attend() {
         let noms: Vec<String> = f.waiting.iter().map(|d| snap.device_name(d)).collect();
-        return (tr!("En attente de {appareil}", appareil = noms.join(", ")), false);
+        return seul(&tr!("En attente de {appareil}", appareil = noms.join(", ")), Icon::Clock);
     }
     if online == 0 {
-        return (tr!("À jour · aucun PC connecté").into(), false);
+        return seul(tr!("À jour · aucun PC connecté"), Icon::Check);
     }
-    (tr!("À jour · {n} PC connecté|À jour · {n} PC connectés", n = online), false)
+    seul(&tr!("À jour · {n} PC connecté|À jour · {n} PC connectés", n = online), Icon::Check)
 }
 
 impl App {
@@ -258,7 +280,12 @@ impl App {
             return Some((Icon::Clock, p.muted));
         }
         if f.busy.contains(&rel) || f.busy_dossiers.contains(&rel) {
-            return Some((Icon::Refresh, p.live));
+            // (il ne manque qu'à des PC hors ligne : rien ne bouge)
+            let bouge = f.need_files > 0 || f.retards.iter().any(|r| r.connected);
+            return Some(if bouge { (Icon::Refresh, p.live) } else { (Icon::Clock, p.muted) });
+        }
+        if f.partiel {
+            return None; // (peut-être en attente aussi : pas de coche sans en être sûr)
         }
         Some((Icon::Check, p.add))
     }
@@ -370,27 +397,27 @@ impl App {
         }
         let Some(snap) = &self.sync.snap else { return };
         for f in &snap.folders {
-            let online = f.devices.iter().filter(|d| snap.devices.iter().any(|x| &x.id == *d && x.connected)).count();
-            let (state, busy) = label_state(f, online, snap);
+            let online = f.devices.iter().filter(|d| !f.waiting.contains(d) && snap.devices.iter().any(|x| &x.id == *d && x.connected)).count();
+            let (etats, icon) = label_state(f, online, snap);
             let conflicts = self.sync.conflicts.get(&f.id).map(|c| c.len()).unwrap_or(0);
             let on = self.tab().path == f.path;
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::click());
             let bg = if on { p.soft } else if r.hovered() { p.hover_bg } else { Color32::TRANSPARENT };
             ui.painter().rect_filled(rect, egui::CornerRadius::same(7), bg);
-            let failed = !f.error.is_empty() || f.state == "error";
-            let (icon, col) = if conflicts > 0 || failed {
-                (Icon::Warning, p.del)
-            } else if busy {
-                (Icon::Refresh, p.live)
-            } else if f.attend() {
-                (Icon::Clock, p.muted)
-            } else {
-                (Icon::Check, p.add)
+            let icon = if conflicts > 0 { Icon::Warning } else { icon };
+            let col = match icon {
+                Icon::Warning => p.del,
+                Icon::Refresh => p.live,
+                Icon::Clock => p.muted,
+                _ => p.add,
             };
             socle::icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.top() + 13.0), vec2(16.0, 16.0)), icon, col);
             ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 13.0), Align2::LEFT_CENTER, &f.label, egui::FontId::proportional(13.5), p.text);
-            let sub = if conflicts > 0 { tr!("{n} conflit|{n} conflits", n = conflicts) } else { state };
-            socle::ui::paint_text_left(ui, egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 20.0), vec2(rect.width(), 18.0)), rect.left() + 32.0, &sub, egui::FontId::proportional(11.5), if conflicts > 0 { p.del } else { p.muted }, rect.width() - 36.0);
+            let etats = if conflicts > 0 { vec![tr!("{n} conflit|{n} conflits", n = conflicts)] } else { etats };
+            let tient = |t: &&String| ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(11.5), p.muted).size().x <= rect.width() - 36.0;
+            let vu = etats.iter().find(tient).unwrap_or(&etats[etats.len() - 1]);
+            socle::ui::paint_text_left(ui, egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 20.0), vec2(rect.width(), 18.0)), rect.left() + 32.0, vu, egui::FontId::proportional(11.5), if conflicts > 0 { p.del } else { p.muted }, rect.width() - 36.0);
+            let r = r.on_hover_text(&etats[0]); // (entier, s'il est abrégé)
             if r.clicked() {
                 acts.push(Action::Navigate(f.path.clone()));
             }
@@ -482,6 +509,11 @@ impl App {
     /// Fenêtres de la synchro, et la demande d'accès d'un invité.
     pub fn draw_sync_windows(&mut self, ui: &mut Ui) {
         if !self.s.sync {
+            return;
+        }
+        // (rien à montrer : l'état, gros pendant un envoi, n'est pas recopié à chaque image)
+        if self.sync.win.is_none() && self.sync.snap.as_ref().is_none_or(|s| s.pending.is_empty() && s.offers.is_empty()) {
+            (self.sync.montree, self.sync.place) = (None, None);
             return;
         }
         let ctx = ui.ctx().clone();
