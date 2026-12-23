@@ -421,6 +421,13 @@ Accepter et partager « {nom} » = Accept and share "{nom}"
 {appareil} a maintenant accès à « {nom} » = {appareil} now has access to "{nom}"
 Refuser = Decline
 Demande refusée = Request declined
+« {appareil} » veut rejoindre « {nom} » = "{appareil}" wants to join "{nom}"
+« {appareil} » partage « {nom} » = "{appareil}" is sharing "{nom}"
+Dossier proposé = Shared folder
+Répondre = Respond
+En attente de {appareil} = Waiting for {appareil}
+Dossier déjà présent : les contenus seront réunis = Folder already exists: contents will be merged
+Dépôt Git : rejoins-le avec un code d’invitation = Git repository: join it with an invitation code
 
 # --- Coffre (notes et fichiers chiffrés) ---
 Coffre = Vault

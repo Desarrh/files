@@ -1,7 +1,7 @@
 # Explorateur — stack technique (document de référence)
 
 Doc de référence du projet. La présentation publique (en anglais, avec les performances) est dans [README.md](README.md).
-Tout ce qui suit est relevé dans le code de `main` (version 0.22.0). Rapports de relecture (EGM) dans `egm/`,
+Tout ce qui suit est relevé dans le code de `main` (version 0.22.1). Rapports de relecture (EGM) dans `egm/`,
 hors dépôt.
 
 ## 1. But et direction
@@ -543,6 +543,12 @@ les commits. Dépôt public `Desarrh/explorateur`.
   Fichiers : `%LOCALAPPDATA%\Explorateur\partage\` (`liens.json`, `compteurs.json`, `etat.json`, `cloudflared.exe`).
 - **Téléphone Android** : fenêtre Appareils → QR code du code de ce PC pour Syncthing-Fork, et demandes en attente
   acceptables par dossier.
+- **Demandes de synchro** : un PC inconnu est une demande d'*appareil* (`Snapshot::pending`, montrée tant qu'une
+  invitation est valable) ; un dossier de plus avec un PC déjà relié est une demande de *dossier*
+  (`/rest/cluster/pending/folders`, `Snapshot::offers`), toujours montrée : il rejoint le nôtre (`share`) ou propose
+  le sien (`join`, emplacement au choix ; refusé dans un dépôt Git, l'offre n'apportant pas les règles d'exclusion).
+  Une à la fois, vues par appareil et dossier (`SyncState::dismissed`, session). « En attente de … » tant que personne
+  n'a accepté : `remoteState` reste souvent `unknown`, c'est l'absence dans `remoteSequence` qui le dit.
 - **Synchro de dossiers entre PC** (« un OneDrive maison », menu ⋯) : Syncthing piloté (`synchro.rs`), toujours en
   marche (survit à la fermeture, redémarre seul, relancé à l'ouverture de session et par l'explorateur s'il est
   arrêté, se met à jour seul). Config créée avec statistiques d'usage refusées, rapports de plantage coupés,

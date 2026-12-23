@@ -455,12 +455,32 @@ pub struct Folder {
     pub busy_dossiers: HashSet<String>,
     /// Motifs d'exclusion (`.stignore`).
     pub ignores: Vec<String>,
+    /// Appareils qui n'ont pas encore accepté ce dossier.
+    pub waiting: Vec<String>,
+}
+
+impl Folder {
+    /// Personne n'a encore accepté : rien ne circule.
+    pub fn attend(&self) -> bool {
+        !self.devices.is_empty() && self.waiting.len() == self.devices.len()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub id: String,
     pub name: String,
+}
+
+/// Dossier annoncé par un appareil déjà relié, et pas partagé avec lui ici : il veut rejoindre le
+/// nôtre (le dossier existe ici), ou nous propose le sien. Syncthing n'en fait pas une demande
+/// d'appareil (`Pending`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Offer {
+    pub folder: String,
+    /// Nom donné par l'autre appareil.
+    pub label: String,
+    pub device: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -470,6 +490,7 @@ pub struct Snapshot {
     pub devices: Vec<Device>,
     pub folders: Vec<Folder>,
     pub pending: Vec<Pending>,
+    pub offers: Vec<Offer>,
 }
 
 impl Snapshot {
@@ -507,6 +528,29 @@ fn names(v: &Value, keys: &[&str], out: &mut HashSet<String>) {
     }
 }
 
+/// Demandes de dossier (`/rest/cluster/pending/folders`), la plus ancienne d'abord.
+pub fn parse_offers(v: &Value) -> Vec<Offer> {
+    let mut l: Vec<(&str, Offer)> = Vec::new();
+    for (folder, f) in v.as_object().into_iter().flatten() {
+        for (device, o) in f["offeredBy"].as_object().into_iter().flatten() {
+            let label = o["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(folder).to_string();
+            l.push((o["time"].as_str().unwrap_or(""), Offer { folder: folder.clone(), label, device: device.clone() }));
+        }
+    }
+    l.sort_by(|a, b| (a.0, &a.1.folder, &a.1.device).cmp(&(b.0, &b.1.folder, &b.1.device)));
+    l.into_iter().map(|o| o.1).collect()
+}
+
+/// `device` a-t-il accepté le dossier ? Relié, il le dit parfois (`remoteState`) ; sinon, Syncthing ne
+/// tient une suite de fichiers (`remoteSequence`) que pour qui partage le dossier, même hors ligne.
+pub fn a_accepte(etat: &str, db: &Value, device: &str) -> bool {
+    match etat {
+        "valid" | "paused" => true,
+        "notSharing" => false,
+        _ => db["remoteSequence"].get(device).is_some() || !db["remoteSequence"].is_object(),
+    }
+}
+
 /// Lit tout l'état utile (une quinzaine d'appels locaux, quelques ms).
 pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
     let st = api.get("/rest/system/status")?;
@@ -536,7 +580,14 @@ pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
                 names(&n, &["progress", "queued", "rest"], &mut busy);
             }
         }
-        for d in devices.iter().filter(|d| connected(d)) {
+        let mut waiting = Vec::new();
+        for d in &devices {
+            let etat = if connected(d) { api.get(&format!("/rest/db/completion?folder={q}&device={}", enc(d))).unwrap_or(Value::Null) } else { Value::Null };
+            if !a_accepte(etat["remoteState"].as_str().unwrap_or(""), &db, d) {
+                waiting.push(d.clone());
+            }
+        }
+        for d in devices.iter().filter(|d| connected(d) && !waiting.contains(d)) {
             if let Ok(n) = api.get(&format!("/rest/db/remoteneed?folder={q}&device={}&perpage=2000", enc(d))) {
                 names(&n, &["files"], &mut busy);
             }
@@ -557,6 +608,7 @@ pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
             busy_dossiers: dossiers_de(&busy),
             busy,
             ignores,
+            waiting,
             id,
         });
     }
@@ -564,6 +616,9 @@ pub fn snapshot(api: &Api) -> Result<Snapshot, String> {
         for (id, v) in p.as_object().into_iter().flatten() {
             s.pending.push(Pending { id: id.clone(), name: v["name"].as_str().unwrap_or("").to_string() });
         }
+    }
+    if let Ok(p) = api.get("/rest/cluster/pending/folders") {
+        s.offers = parse_offers(&p);
     }
     Ok(s)
 }
@@ -877,6 +932,11 @@ pub fn revoke(api: &Api, folder: &str, device: &str) -> Result<(), String> {
 /// Ignore une demande de connexion.
 pub fn refuse(api: &Api, device: &str) -> Result<(), String> {
     api.call("DELETE", &format!("/rest/cluster/pending/devices?device={}", enc(device)), None, Duration::from_secs(10)).map(|_| ())
+}
+
+/// Ignore une demande de dossier d'un appareil déjà relié (elle peut revenir à sa prochaine connexion).
+pub fn refuse_folder(api: &Api, folder: &str, device: &str) -> Result<(), String> {
+    api.call("DELETE", &format!("/rest/cluster/pending/folders?folder={}&device={}", enc(folder), enc(device)), None, Duration::from_secs(10)).map(|_| ())
 }
 
 /// Vérifie et normalise un code d'appareil Syncthing.
@@ -1234,7 +1294,7 @@ impl Drop for Hub {
     }
 }
 
-const EVENTS: &str = "StateChanged,FolderSummary,FolderCompletion,FolderErrors,DeviceConnected,DeviceDisconnected,DevicePaused,DeviceResumed,PendingDevicesChanged,PendingFoldersChanged,ConfigSaved,LocalIndexUpdated,RemoteIndexUpdated,ItemFinished";
+const EVENTS: &str = "StateChanged,FolderSummary,FolderCompletion,FolderErrors,DeviceConnected,DeviceDisconnected,DevicePaused,DeviceResumed,PendingDevicesChanged,PendingFoldersChanged,ClusterConfigReceived,ConfigSaved,LocalIndexUpdated,RemoteIndexUpdated,ItemFinished";
 
 impl Hub {
     /// Démarre Syncthing si besoin (installation comprise) puis le suit.

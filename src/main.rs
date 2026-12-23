@@ -45,6 +45,8 @@ mod telephone_ui;
 mod tests;
 #[cfg(test)]
 mod tests_fichiers;
+#[cfg(test)]
+mod tests_synchro;
 mod thumbs;
 mod ui;
 mod viewer;

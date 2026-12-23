@@ -3,7 +3,7 @@ use crate::app::BatchRename;
 use crate::extras::batch_names;
 use std::path::{Path, PathBuf};
 
-fn tmpdir(name: &str) -> PathBuf {
+pub fn tmpdir(name: &str) -> PathBuf {
     // Compteur : un même nom réutilisé (boucles) ne retombe jamais sur un dossier que Windows
     // n'a pas encore fini d'effacer (.git verrouillé un instant après git).
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1384,6 +1384,7 @@ fn synchro_bout_en_bout() {
     }
     let a = ensure_running(&da, Net::Loopback(pa)).unwrap();
     let b = ensure_running(&db, Net::Loopback(pb)).unwrap();
+    let _arret = crate::tests_synchro::Arret([a.clone(), b.clone()]);
     let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
         let t = Instant::now();
         while !f() {
@@ -1457,6 +1458,8 @@ fn synchro_bout_en_bout() {
     assert_eq!((n, bytes, name.as_str()), (1, 12 * 1024 * 1024, "gros.bin"));
     assert!(ida.starts_with(&by), "auteur : A");
     drop(hub);
+    // Dossiers suivants, entre deux PC qui se connaissent déjà.
+    crate::tests_synchro::entre_pc_relies(&a, &b, (&da, pa), (&db, pb), &fid, &root);
     // « Ne pas synchroniser » et retrait d'accès.
     set_ignored(&a, &fid, "tmp", true).unwrap();
     assert!(snapshot(&a).unwrap().folders.iter().find(|f| f.id == fid).unwrap().ignores.contains(&"/tmp".to_string()));
@@ -1510,7 +1513,7 @@ fn capture_synchro() {
                             ignores: vec!["/bases".into()],
                             ..Default::default()
                         }],
-                        pending: vec![],
+                        ..Default::default()
                     });
                     app.sync.conflicts.insert("f".into(), crate::synchro::conflict_infos(&d2));
                     if win {
@@ -2625,7 +2628,7 @@ impl Seq {
     }
 }
 
-fn textes_peints(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+pub fn textes_peints(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
     match s {
         egui::Shape::Vec(v) => v.iter().for_each(|s| textes_peints(s, out)),
         egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
@@ -2930,7 +2933,7 @@ fn seq_sync() {
             busy: restants.iter().map(|r| r.0.to_string()).collect(),
             ..Default::default()
         }],
-        pending: vec![],
+        ..Default::default()
     };
     let d = dir.clone();
     capture_seq(

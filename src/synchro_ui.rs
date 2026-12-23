@@ -4,6 +4,7 @@
 use crate::app::{Action, App};
 use crate::synchro::{self, ConflictInfo, Hub, Invite, Msg, Net, OpenInvite, Resolve, Versions};
 use egui::{Align2, Color32, RichText, Ui, vec2};
+use std::time::{Duration, Instant};
 use socle::icons::Icon;
 use socle::tr;
 use std::path::{Path, PathBuf};
@@ -49,13 +50,27 @@ pub struct SyncState {
     pub authors: std::collections::HashMap<PathBuf, String>,
     /// Conflits par dossier.
     pub conflicts: std::collections::HashMap<String, Vec<ConflictInfo>>,
-    /// Demandes de connexion refusées ou ignorées pendant cette session.
-    pub dismissed: std::collections::HashSet<String>,
+    /// Demandes déjà vues, par appareil et dossier (vide : l'appareil lui-même) : cachées pour cette
+    /// session, ou jusqu'à un instant donné (acceptée : si elle est encore là ensuite, c'est un échec).
+    pub dismissed: std::collections::HashMap<Demande, Option<Instant>>,
+    /// Emplacement choisi pour le dossier proposé affiché.
+    pub place: Option<Place>,
     /// État précédent de chaque dossier (pour chercher les conflits à la fin d'une synchro).
     last_state: std::collections::HashMap<String, String>,
 }
 
-fn label_state(f: &synchro::Folder, online: usize) -> (String, bool) {
+/// Une demande : (appareil, dossier).
+pub type Demande = (String, String);
+
+/// Où poser un dossier proposé.
+pub struct Place {
+    demande: Demande,
+    pub chemin: String,
+    avis: Option<&'static str>,
+    refus: bool,
+}
+
+fn label_state(f: &synchro::Folder, online: usize, snap: &synchro::Snapshot) -> (String, bool) {
     let busy = f.need_files > 0 || matches!(f.state.as_str(), "syncing" | "sync-preparing" | "scanning" | "sync-waiting" | "scan-waiting");
     if !f.error.is_empty() || f.state == "error" {
         return (tr!("Erreur : {e}", e = if f.error.is_empty() { tr!("voir Syncthing") } else { f.error.as_str() }), false);
@@ -71,6 +86,10 @@ fn label_state(f: &synchro::Folder, online: usize) -> (String, bool) {
     }
     if f.devices.is_empty() {
         return (tr!("Prêt").into(), false);
+    }
+    if f.attend() {
+        let noms: Vec<String> = f.waiting.iter().map(|d| snap.device_name(d)).collect();
+        return (tr!("En attente de {appareil}", appareil = noms.join(", ")), false);
     }
     if online == 0 {
         return (tr!("À jour · aucun PC connecté").into(), false);
@@ -229,6 +248,9 @@ impl App {
         if !synchro::shared_in_repo(&f.ignores, &rel) {
             return None;
         }
+        if f.attend() {
+            return Some((Icon::Clock, p.muted));
+        }
         if f.busy.contains(&rel) || f.busy_dossiers.contains(&rel) {
             return Some((Icon::Refresh, p.live));
         }
@@ -343,7 +365,7 @@ impl App {
         let Some(snap) = &self.sync.snap else { return };
         for f in &snap.folders {
             let online = f.devices.iter().filter(|d| snap.devices.iter().any(|x| &x.id == *d && x.connected)).count();
-            let (state, busy) = label_state(f, online);
+            let (state, busy) = label_state(f, online, snap);
             let conflicts = self.sync.conflicts.get(&f.id).map(|c| c.len()).unwrap_or(0);
             let on = self.tab().path == f.path;
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::click());
@@ -354,6 +376,8 @@ impl App {
                 (Icon::Warning, p.del)
             } else if busy {
                 (Icon::Refresh, p.live)
+            } else if f.attend() {
+                (Icon::Clock, p.muted)
             } else {
                 (Icon::Check, p.add)
             };
@@ -392,12 +416,8 @@ impl App {
         };
         match a {
             SyncAct::AddFolder(path) => {
-                let snap = self.sync.snap.as_ref();
-                let clash = snap.into_iter().flat_map(|s| &s.folders).any(|f| crate::fsx::dedans(&path, &f.path) || crate::fsx::dedans(&f.path, &path));
-                if path.parent().is_none() || path.file_name().is_none_or(|n| crate::fsx::is_system_dir(&n.to_string_lossy().to_lowercase())) {
-                    self.toast(tr!("Ce dossier ne peut pas être synchronisé (disque entier ou dossier système)"), true);
-                } else if clash {
-                    self.toast(tr!("Ce dossier contient ou est dans un dossier déjà synchronisé"), true);
+                if let Some(r) = refus_dossier(&path, self.sync.snap.as_ref()) {
+                    self.toast(r, true);
                 } else if path.join(".git").exists() {
                     // Dépôt Git : le code passe par GitHub, on ne choisit que des données hors Git.
                     let (p2, tx, c2) = (path.clone(), hub.tx.clone(), ctx.clone());
@@ -423,6 +443,8 @@ impl App {
                 let label = self.sync_label(&folder);
                 let e = synchro::now() + synchro::INVITE_SECS;
                 let code = Invite { d: snap.my_id.clone(), n: snap.my_name.clone(), f: folder.clone(), l: label.clone(), e, i: snap.folders.iter().find(|f| f.id == folder).map(|f| f.ignores.clone()).unwrap_or_default() }.encode();
+                // (invitation neuve : une demande refusée pour ce dossier peut revenir)
+                self.sync.dismissed.retain(|d, _| d.1 != folder);
                 self.s.sync_invites.push(OpenInvite { folder, label: label.clone(), expires: e });
                 self.ctx.copy_text(code.clone());
                 self.sync.win = Some(SyncWin::Invite { label, code });
@@ -461,6 +483,10 @@ impl App {
         let mut close = false;
         let hub_ctx = self.ctx.clone();
         let snap = self.sync.snap.clone().unwrap_or_default();
+        // Une demande passe devant une invitation laissée ouverte (elle revient après).
+        if matches!(self.sync.win, None | Some(SyncWin::Invite { .. })) && (self.draw_sync_request(&ctx, &snap) || self.draw_sync_offer(&ctx, &snap)) {
+            return;
+        }
         let win = |title: &str| egui::Window::new(title.to_string()).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0));
         match &mut self.sync.win {
             None => {}
@@ -587,6 +613,16 @@ impl App {
                                     let (fid, id, n2) = (folder.clone(), r.id.clone(), n.clone());
                                     hub.run(&hub_ctx, move |api| synchro::share(api, &fid, &id, &n2).map(|_| tr!("{appareil} a maintenant accès à ce dossier", appareil = n2)));
                                 }
+                            }
+                        });
+                    }
+                    // Dossiers demandés ou proposés par un PC déjà relié (« Plus tard » se rattrape ici).
+                    for o in &snap.offers {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(texte_offre(&snap, o)).color(p.live));
+                            if ui.button(tr!("Répondre")).clicked() {
+                                self.sync.dismissed.remove(&(o.device.clone(), o.folder.clone()));
+                                close = true;
                             }
                         });
                     }
@@ -829,15 +865,20 @@ impl App {
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.sync.win.is_some() {
             self.sync.win = None;
         }
-        self.draw_sync_request(&ctx, &snap);
     }
 
-    /// Quelqu'un a utilisé une invitation encore valable : on demande d'accepter.
-    fn draw_sync_request(&mut self, ctx: &egui::Context, snap: &synchro::Snapshot) {
-        if self.sync.win.is_some() || self.s.sync_invites.is_empty() {
-            return;
+    /// Demande déjà vue ?
+    fn sync_vue(&self, device: &str, folder: &str) -> bool {
+        let d = self.sync.dismissed.get(&(device.to_string(), folder.to_string()));
+        d.is_some_and(|t| t.is_none_or(|t| t > Instant::now()))
+    }
+
+    /// Un PC inconnu a utilisé une invitation encore valable : on demande d'accepter. Vrai : affichée.
+    fn draw_sync_request(&mut self, ctx: &egui::Context, snap: &synchro::Snapshot) -> bool {
+        if self.s.sync_invites.is_empty() {
+            return false;
         }
-        let Some(req) = snap.pending.iter().find(|r| !self.sync.dismissed.contains(&r.id)).cloned() else { return };
+        let Some(req) = snap.pending.iter().find(|r| !self.sync_vue(&r.id, "")).cloned() else { return false };
         let p = self.pal;
         let invites = self.s.sync_invites.clone();
         let name = if req.name.is_empty() { req.id.chars().take(7).collect() } else { req.name.clone() };
@@ -873,9 +914,142 @@ impl App {
             });
         });
         if done {
-            self.sync.dismissed.insert(req.id);
+            self.sync.dismissed.insert((req.id, String::new()), None);
         }
+        true
     }
+
+    /// Un PC déjà relié veut rejoindre un dossier d'ici, ou en propose un : toujours demander, une
+    /// demande à la fois. Vrai : affichée.
+    fn draw_sync_offer(&mut self, ctx: &egui::Context, snap: &synchro::Snapshot) -> bool {
+        let Some(o) = snap.offers.iter().find(|o| !self.sync_vue(&o.device, &o.folder)).cloned() else {
+            self.sync.place = None;
+            return false;
+        };
+        let p = self.pal;
+        let demande = (o.device.clone(), o.folder.clone());
+        let ici = snap.folders.iter().find(|f| f.id == o.folder);
+        if ici.is_none() && self.sync.place.as_ref().is_none_or(|l| l.demande != demande) {
+            let chemin = self.sync_emplacement(&nom_offre(&o), snap).to_string_lossy().into_owned();
+            let (avis, refus) = avis_place(&chemin, snap);
+            self.sync.place = Some(Place { demande: demande.clone(), chemin, avis, refus });
+        }
+        // (cachée jusqu'à : None = fin de la session)
+        let mut vue: Option<Option<Instant>> = None;
+        egui::Window::new(if ici.is_some() { tr!("Demande d’accès") } else { tr!("Dossier proposé") }).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let large = (ctx.content_rect().width() - 40.0).min(420.0);
+            ui.set_max_width(large);
+            ui.label(texte_offre(snap, &o));
+            let mut pret = true;
+            if let Some(l) = self.sync.place.as_mut().filter(|_| ici.is_none()) {
+                ui.label(tr!("Emplacement"));
+                if ui.add(egui::TextEdit::singleline(&mut l.chemin).desired_width(large - 20.0)).changed() {
+                    (l.avis, l.refus) = avis_place(&l.chemin, snap);
+                }
+                if let Some(a) = l.avis {
+                    ui.label(RichText::new(a).size(12.0).color(if l.refus { p.del } else { p.live }));
+                }
+                pret = !l.refus;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(pret, egui::Button::new(RichText::new(tr!("Accepter")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
+                    if let Some(hub) = &self.sync.hub {
+                        let (o, qui) = (o.clone(), snap.device_name(&o.device));
+                        if let Some(f) = ici {
+                            let nom = f.label.clone();
+                            hub.run(&self.ctx, move |api| synchro::share(api, &o.folder, &o.device, &qui).map(|_| tr!("{appareil} a maintenant accès à « {nom} »", appareil = qui, nom = nom)));
+                        } else if let Some(l) = &self.sync.place {
+                            let dest = PathBuf::from(l.chemin.trim());
+                            hub.run(&self.ctx, move |api| {
+                                let nom = nom_offre(&o);
+                                synchro::join(api, &Invite { d: o.device, n: qui, f: o.folder, l: nom.clone(), e: 0, i: vec![] }, &dest, &[])?;
+                                Ok(tr!("« {nom} » est synchronisé", nom = nom))
+                            });
+                        }
+                    }
+                    // Invitation utilisée : elle ne sert plus.
+                    if let Some(i) = self.s.sync_invites.iter().position(|i| i.folder == demande.1) {
+                        self.s.sync_invites.remove(i);
+                    }
+                    vue = Some(Some(Instant::now() + Duration::from_secs(8)));
+                    ctx.request_repaint_after(Duration::from_secs(8));
+                }
+                if ui.button(RichText::new(tr!("Refuser")).color(p.del)).clicked() {
+                    if let Some(hub) = &self.sync.hub {
+                        let (d, f) = demande.clone();
+                        hub.run(&self.ctx, move |api| synchro::refuse_folder(api, &f, &d).map(|_| tr!("Demande refusée").into()));
+                    }
+                    vue = Some(None);
+                }
+                if ui.button(tr!("Plus tard")).clicked() {
+                    vue = Some(None);
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            vue = vue.or(Some(None));
+        }
+        if let Some(v) = vue {
+            self.sync.dismissed.insert(demande, v);
+        }
+        true
+    }
+
+    /// Emplacement proposé : dans le dossier affiché, jamais à l'intérieur d'un dossier déjà synchronisé.
+    fn sync_emplacement(&self, nom: &str, snap: &synchro::Snapshot) -> PathBuf {
+        let ici = &self.tab().path;
+        let base = if crate::recents::is_recents(ici) { dirs::home_dir().unwrap_or_default() } else { ici.clone() };
+        let base = snap.folder_of(&base).and_then(|(f, _)| f.path.parent().map(Path::to_path_buf)).unwrap_or(base);
+        base.join(nom)
+    }
+}
+
+/// Nom d'un dossier proposé, tel que l'autre PC l'envoie : sans caractère invisible, et court.
+fn nom_offre(o: &synchro::Offer) -> String {
+    crate::coffre::nom_sur(&o.label).chars().take(60).collect::<String>().trim_end_matches(['.', ' ']).to_string()
+}
+
+/// « PC-B » veut rejoindre « X », ou « PC-B » partage « X ».
+fn texte_offre(snap: &synchro::Snapshot, o: &synchro::Offer) -> String {
+    let qui = snap.device_name(&o.device);
+    match snap.folders.iter().find(|f| f.id == o.folder) {
+        Some(f) => tr!("« {appareil} » veut rejoindre « {nom} »", appareil = qui, nom = f.label),
+        None => tr!("« {appareil} » partage « {nom} »", appareil = qui, nom = nom_offre(o)),
+    }
+}
+
+/// Raison de refuser un dossier à synchroniser : disque, dossier système, ou déjà synchronisé.
+fn refus_dossier(path: &Path, snap: Option<&synchro::Snapshot>) -> Option<&'static str> {
+    let clash = snap.into_iter().flat_map(|s| &s.folders).any(|f| crate::fsx::dedans(path, &f.path) || crate::fsx::dedans(&f.path, path));
+    if path.parent().is_none() || path.file_name().is_none_or(|n| crate::fsx::is_system_dir(&n.to_string_lossy().to_lowercase())) {
+        Some(tr!("Ce dossier ne peut pas être synchronisé (disque entier ou dossier système)"))
+    } else if clash {
+        Some(tr!("Ce dossier contient ou est dans un dossier déjà synchronisé"))
+    } else {
+        None
+    }
+}
+
+/// Emplacement d'un dossier proposé : (à dire, refusé ?). Lu une fois par changement.
+fn avis_place(chemin: &str, snap: &synchro::Snapshot) -> (Option<&'static str>, bool) {
+    let p = Path::new(chemin.trim());
+    if !p.is_absolute() {
+        return (None, true);
+    }
+    if let Some(r) = refus_dossier(p, Some(snap)) {
+        return (Some(r), true);
+    }
+    // (un partage réseau muet ferait attendre : pas de question à son sujet)
+    if !crate::fsx::disque_local(p) {
+        return (None, false);
+    }
+    // Un dépôt enverrait son code et ses secrets : l'offre n'apporte pas les règles de l'invitation.
+    if p.join(".git").exists() {
+        return (Some(tr!("Dépôt Git : rejoins-le avec un code d’invitation")), true);
+    }
+    let plein = std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
+    (plein.then(|| tr!("Dossier déjà présent : les contenus seront réunis")), false)
 }
 
 /// Chemin relatif réel (casse conservée, « / ») de `path` dans `root`.
