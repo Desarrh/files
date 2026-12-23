@@ -189,7 +189,8 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - A QR code to scan with the phone's camera: the phone downloads the chosen files (a folder comes as a zip made on
   the fly), or sends photos and files to the open folder from a simple web page. No app, no account, no Internet,
   cloud or relay: a small server on this PC's local address only.
-- The link holds a random 256-bit token, lasts 15 minutes and stops when the window closes. Only the chosen items
+- The link holds a random 256-bit token, takes new downloads for 15 minutes (one already started is
+  finished) and stops when the window closes. Only the chosen items
   are served (by number, never by path); received names are cleaned and never overwrite a file.
 - The first time, Windows asks to allow Files on the network: allow it for private networks. Plain HTTP on the
   home network: avoid it on public Wi-Fi.

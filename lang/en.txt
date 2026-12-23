@@ -748,6 +748,7 @@ erreur Windows {code} = Windows error {code}
 {name} : {n} fichier écrit entre-temps, laissé à sa place|{name} : {n} fichiers écrits entre-temps, laissés à leur place = {name}: {n} file written meanwhile, left in place|{name}: {n} files written meanwhile, left in place
 {label} en cours = {label} in progress
 Travail en cours = Work in progress
+Transfert en cours… = Transfer in progress…
 Finir puis fermer = Finish, then close
 Rester = Stay
 zip invalide : {e} = invalid zip: {e}

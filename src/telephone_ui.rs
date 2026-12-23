@@ -20,6 +20,10 @@ impl TelWin {
     pub fn url_mut(&mut self) -> Option<&mut String> {
         self.serveur.as_mut().ok().map(|s| &mut s.url)
     }
+    /// Le lien a expiré, vu de la fenêtre.
+    pub fn expirer(&mut self) {
+        self.serveur.as_mut().unwrap().fin = Instant::now();
+    }
 }
 
 impl App {
@@ -74,7 +78,13 @@ impl App {
                     }
                     Ok(s) if Instant::now() >= s.fin => {
                         ui.label(tr!("Lien expiré"));
-                        nouveau = ui.button(tr!("Nouveau lien")).clicked();
+                        // (un lien neuf couperait ce qui passe encore)
+                        if s.en_cours() {
+                            ui.label(RichText::new(tr!("Transfert en cours…")).color(p.live));
+                            ctx.request_repaint_after(Duration::from_secs(1));
+                        } else {
+                            nouveau = ui.button(tr!("Nouveau lien")).clicked();
+                        }
                     }
                     Ok(s) => {
                         ui.label(RichText::new(tr!("Même Wi-Fi que ce PC")).color(p.muted).size(12.5)).on_hover_text(tr!("Si Windows le demande, autorise Files sur les réseaux privés"));

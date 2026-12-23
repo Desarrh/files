@@ -2,10 +2,11 @@
 //!
 //! - Un petit serveur HTTP écoute sur l'adresse **locale** du PC (jamais 0.0.0.0) et refuse les
 //!   connexions qui ne viennent pas du réseau local (adresses privées, lien local, la machine).
-//! - L'adresse contient un jeton aléatoire de 256 bits ; elle expire au bout de 15 min ou à la
-//!   fermeture de la fenêtre (les transferts en cours s'arrêtent).
+//! - L'adresse contient un jeton aléatoire de 256 bits. Au bout de 15 min, plus aucune nouvelle
+//!   demande, mais un transfert commencé va au bout ; fermer la fenêtre arrête tout, tout de suite.
 //! - Envoi : seuls les éléments choisis sont servis, **par numéro** (jamais un chemin venu de
-//!   l'adresse) ; un dossier part en zip fabriqué à la volée (liens et jonctions ignorés).
+//!   l'adresse) ; un dossier part en zip fabriqué à la volée (liens et jonctions ignorés), par
+//!   morceaux (« chunked ») : coupé en route, le navigateur sait que le téléchargement a échoué.
 //! - Réception : les fichiers arrivent dans le dossier choisi, noms nettoyés comme pour le coffre
 //!   (`coffre::nom_sur`), jamais d'écrasement (« nom (2).ext »).
 //! - Windows demande lui-même, au premier vrai usage, d'autoriser l'app sur le réseau : on ne
@@ -47,7 +48,15 @@ pub struct Serveur {
     pub url: String,
     pub fin: Instant,
     stop: Arc<AtomicBool>,
+    transferts: Arc<AtomicUsize>,
     pub evts: crossbeam_channel::Receiver<Evt>,
+}
+
+impl Serveur {
+    /// Un fichier est-il en train de passer ?
+    pub fn en_cours(&self) -> bool {
+        self.transferts.load(Ordering::SeqCst) > 0
+    }
 }
 
 impl Drop for Serveur {
@@ -158,17 +167,22 @@ fn egal(a: &[u8], b: &[u8]) -> bool {
 
 /// Démarre le serveur sur `ip` (adresse locale du PC ; 127.0.0.1 dans les tests).
 pub fn demarrer(mode: Mode, ip: Ipv4Addr, ctx: Option<egui::Context>) -> std::io::Result<Serveur> {
+    demarrer_pour(mode, ip, ctx, DUREE)
+}
+
+fn demarrer_pour(mode: Mode, ip: Ipv4Addr, ctx: Option<egui::Context>, duree: Duration) -> std::io::Result<Serveur> {
     let listener = TcpListener::bind((ip, 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let jeton = jeton()?;
     let url = format!("http://{ip}:{port}/{jeton}/");
-    let fin = Instant::now() + DUREE;
+    let fin = Instant::now() + duree;
     let stop = Arc::new(AtomicBool::new(false));
+    let transferts = Arc::new(AtomicUsize::new(0));
     let (tx, evts) = crossbeam_channel::unbounded();
-    let st = Arc::new(Etat { mode, jeton, fin, stop: stop.clone(), tx, ctx, actives: AtomicUsize::new(0) });
+    let st = Arc::new(Etat { mode, jeton, fin, stop: stop.clone(), tx, ctx, actives: AtomicUsize::new(0), transferts: transferts.clone() });
     std::thread::Builder::new().name("telephone".into()).spawn(move || boucle(listener, st))?;
-    Ok(Serveur { url, fin, stop, evts })
+    Ok(Serveur { url, fin, stop, transferts, evts })
 }
 
 struct Etat {
@@ -179,11 +193,17 @@ struct Etat {
     tx: crossbeam_channel::Sender<Evt>,
     ctx: Option<egui::Context>,
     actives: AtomicUsize,
+    transferts: Arc<AtomicUsize>,
 }
 
 impl Etat {
+    /// Fenêtre fermée : tout s'arrête.
+    fn arrete(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+    /// Plus de nouvelle demande (ce qui a commencé va au bout).
     fn fini(&self) -> bool {
-        self.stop.load(Ordering::SeqCst) || Instant::now() >= self.fin
+        self.arrete() || Instant::now() >= self.fin
     }
     fn evt(&self, e: Evt) {
         let _ = self.tx.send(e);
@@ -220,8 +240,29 @@ fn boucle(listener: TcpListener, st: Arc<Etat>) {
 
 // ---------- HTTP ----------
 
+/// Un transfert compté tant qu'il dure.
+struct Transfert<'a>(&'a Etat);
+
+impl<'a> Transfert<'a> {
+    fn neuf(st: &'a Etat) -> Self {
+        st.transferts.fetch_add(1, Ordering::SeqCst);
+        Transfert(st)
+    }
+}
+
+impl Drop for Transfert<'_> {
+    fn drop(&mut self) {
+        self.0.transferts.fetch_sub(1, Ordering::SeqCst);
+        if let Some(c) = &self.0.ctx {
+            c.request_repaint();
+        }
+    }
+}
+
 struct Req {
     methode: String,
+    /// HTTP/1.1 (sinon, le client ne comprend pas l'envoi par morceaux).
+    v11: bool,
     chemin: String,
     longueur: Option<u64>,
 }
@@ -233,6 +274,7 @@ fn lire_entete(r: &mut BufReader<TcpStream>) -> Option<Req> {
     total += r.by_ref().take(8192).read_line(&mut ligne).ok()?;
     let mut it = ligne.split_whitespace();
     let (methode, chemin) = (it.next()?.to_string(), it.next()?.to_string());
+    let v11 = it.next() == Some("HTTP/1.1");
     let mut longueur = None;
     loop {
         let mut h = String::new();
@@ -252,7 +294,7 @@ fn lire_entete(r: &mut BufReader<TcpStream>) -> Option<Req> {
             }
         }
     }
-    Some(Req { methode, chemin, longueur })
+    Some(Req { methode, v11, chemin, longueur })
 }
 
 const SECURITE: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\nX-Frame-Options: DENY\r\n";
@@ -329,7 +371,11 @@ fn traiter(s: TcpStream, st: &Etat) {
         }
         (Mode::Envoi(items), "GET", f) if f.starts_with("f/") => {
             let Some(p) = f[2..].parse::<usize>().ok().and_then(|i| items.get(i)) else { return introuvable(&mut s) };
-            match envoyer(&mut s, p, st) {
+            let r = {
+                let _t = Transfert::neuf(st);
+                envoyer(&mut s, p, req.v11, st)
+            };
+            match r {
                 Ok(true) => st.evt(Evt::Envoye(nom_envoi(p))),
                 Ok(false) => {}
                 Err(e) => st.evt(Evt::Erreur(format!("{} : {e}", nom_envoi(p)))),
@@ -343,7 +389,11 @@ fn traiter(s: TcpStream, st: &Etat) {
             let Some(n) = req.longueur else {
                 return repondre(&mut s, "411 Length Required", "text/plain; charset=utf-8", b"");
             };
-            match recevoir(&mut r, dossier, &nom, n, st) {
+            let recu = {
+                let _t = Transfert::neuf(st);
+                recevoir(&mut r, dossier, &nom, n, st)
+            };
+            match recu {
                 Ok(p) => {
                     let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     repondre(&mut s, "200 OK", "text/plain; charset=utf-8", n.as_bytes());
@@ -380,12 +430,12 @@ fn decoder(t: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Copie `de` vers `vers` en s'arrêtant si le lien est fermé.
+/// Copie `de` vers `vers` en s'arrêtant si la fenêtre est fermée (pas si le lien expire).
 fn copier(de: &mut impl Read, vers: &mut impl Write, st: &Etat, max: Option<u64>) -> std::io::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        if st.fini() {
+        if st.arrete() {
             return Err(std::io::Error::other(tr!("lien fermé")));
         }
         let voulu = max.map_or(buf.len(), |m| (m - total).min(buf.len() as u64) as usize);
@@ -401,9 +451,32 @@ fn copier(de: &mut impl Read, vers: &mut impl Write, st: &Etat, max: Option<u64>
     }
 }
 
+/// Corps envoyé par morceaux (`Transfer-Encoding: chunked`) : sans le morceau de fin, le navigateur
+/// sait que le téléchargement est coupé. `par_morceaux` faux : tel quel (vieux client).
+struct Morceaux<W: Write> {
+    vers: W,
+    par_morceaux: bool,
+}
+
+impl<W: Write> Write for Morceaux<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.par_morceaux && !b.is_empty() {
+            write!(self.vers, "{:x}\r\n", b.len())?;
+            self.vers.write_all(b)?;
+            self.vers.write_all(b"\r\n")?;
+        } else {
+            self.vers.write_all(b)?;
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.vers.flush()
+    }
+}
+
 /// Envoie un fichier, ou un dossier en zip (sans compression : photos et vidéos le sont déjà).
 /// `Ok(true)` : envoyé en entier.
-fn envoyer(s: &mut TcpStream, p: &Path, st: &Etat) -> std::io::Result<bool> {
+fn envoyer(s: &mut TcpStream, p: &Path, v11: bool, st: &Etat) -> std::io::Result<bool> {
     let nom = nom_envoi(p);
     if p.is_file() {
         let mut f = std::fs::File::open(p)?;
@@ -415,21 +488,27 @@ fn envoyer(s: &mut TcpStream, p: &Path, st: &Etat) -> std::io::Result<bool> {
         s.write_all(tete.as_bytes())?;
         return Ok(copier(&mut f, s, st, Some(n))? == n);
     }
-    // Dossier : zip fabriqué pendant l'envoi, longueur inconnue (fin = fermeture).
+    // Dossier : zip fabriqué pendant l'envoi, longueur inconnue.
     let tete = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: {}\r\n{SECURITE}Connection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n{}Content-Disposition: {}\r\n{SECURITE}Connection: close\r\n\r\n",
+        if v11 { "Transfer-Encoding: chunked\r\n" } else { "" },
         crate::partage::disposition(&nom)
     );
     s.write_all(tete.as_bytes())?;
     let share = crate::partage::Share { paths: vec![p.to_path_buf()], ..Default::default() };
-    let mut z = zip::ZipWriter::new_stream(std::io::BufWriter::with_capacity(256 * 1024, s.try_clone()?));
+    let mut sortie = std::io::BufWriter::with_capacity(256 * 1024, Morceaux { vers: s.try_clone()?, par_morceaux: v11 });
+    let mut z = zip::ZipWriter::new_stream(&mut sortie);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
     for (rel, chemin, _) in crate::partage::files(&share) {
         let Ok(mut f) = std::fs::File::open(&chemin) else { continue };
         z.start_file(rel, opts).map_err(std::io::Error::other)?;
         copier(&mut f, &mut z, st, None)?;
     }
-    z.finish().map_err(std::io::Error::other)?.flush()?;
+    z.finish().map_err(std::io::Error::other)?;
+    sortie.flush()?;
+    if v11 {
+        s.write_all(b"0\r\n\r\n")?; // (le morceau de fin : tout est parti)
+    }
     Ok(true)
 }
 
@@ -515,10 +594,184 @@ mod tests {
         s.write_all(corps).unwrap();
         let mut tout = Vec::new();
         let _ = s.read_to_end(&mut tout);
+        let (tete, corps, entier) = lire_reponse(&tout);
+        assert!(entier, "réponse coupée");
+        let code = tete.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (code, tete, corps)
+    }
+
+    /// Réponse complète d'un navigateur : (en-têtes, corps, reçu en entier ?).
+    fn lire_reponse(tout: &[u8]) -> (String, Vec<u8>, bool) {
         let i = tout.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(tout.len());
         let tete = String::from_utf8_lossy(&tout[..i]).into_owned();
-        let code = tete.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        (code, tete, tout.get(i + 4..).unwrap_or_default().to_vec())
+        let mut reste = tout.get(i + 4..).unwrap_or_default();
+        if !tete.contains("Transfer-Encoding: chunked") {
+            let n = tete.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map(|n| n.parse::<usize>().unwrap());
+            return (tete, reste.to_vec(), n.is_none_or(|n| n == reste.len()));
+        }
+        let mut corps = Vec::new();
+        loop {
+            let Some(j) = reste.windows(2).position(|w| w == b"\r\n") else { return (tete, corps, false) };
+            let n = usize::from_str_radix(std::str::from_utf8(&reste[..j]).unwrap(), 16).unwrap();
+            reste = &reste[j + 2..];
+            if n == 0 {
+                return (tete, corps, reste == b"\r\n");
+            }
+            if reste.len() < n + 2 {
+                return (tete, corps, false);
+            }
+            corps.extend_from_slice(&reste[..n]);
+            assert_eq!(&reste[n..n + 2], b"\r\n");
+            reste = &reste[n + 2..];
+        }
+    }
+
+    /// Demande `f/<i>` et lit le début, comme un téléphone lent ; la suite est à lire plus tard.
+    pub fn commencer(url: &str, i: usize) -> (TcpStream, Vec<u8>) {
+        let mut s = TcpStream::connect(url.trim_start_matches("http://").split('/').next().unwrap()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(format!("GET {}f/{i} HTTP/1.1\r\nHost: x\r\n\r\n", chemin_de(url)).as_bytes()).unwrap();
+        let mut debut = vec![0; 100_000];
+        s.read_exact(&mut debut).unwrap();
+        (s, debut)
+    }
+
+    fn finir((mut s, mut v): (TcpStream, Vec<u8>)) -> (String, Vec<u8>, bool) {
+        let _ = s.read_to_end(&mut v);
+        lire_reponse(&v)
+    }
+
+    /// Un fichier et un dossier de 60 Mo : bien plus que ce que Windows garde en route.
+    pub fn gros(nom: &str) -> (PathBuf, Vec<PathBuf>) {
+        let d = dossier(nom);
+        std::fs::create_dir_all(d.join("Film")).unwrap();
+        let contenu: Vec<u8> = (0..60u32 << 20).map(|i| (i / 4096) as u8).collect();
+        std::fs::write(d.join("film.mkv"), &contenu).unwrap();
+        std::fs::write(d.join("Film").join("film.mkv"), &contenu).unwrap();
+        (d.clone(), vec![d.join("film.mkv"), d.join("Film")])
+    }
+
+    /// Le lien expire pendant un transfert : il va au bout, les nouvelles demandes sont refusées.
+    #[test]
+    fn telephone_expire_sans_couper_un_transfert() {
+        let (d, items) = gros("expire");
+        let srv = demarrer_pour(Mode::Envoi(items.clone()), Ipv4Addr::LOCALHOST, None, Duration::from_millis(1500)).unwrap();
+        let (a, b) = (commencer(&srv.url, 0), commencer(&srv.url, 1));
+        assert!(srv.en_cours());
+        std::thread::sleep(srv.fin.saturating_duration_since(Instant::now()) + Duration::from_millis(400));
+        // nouvelle demande : refusée
+        let hote = srv.url.trim_start_matches("http://").split('/').next().unwrap().to_string();
+        let refuse = TcpStream::connect(&hote).map(|mut s| {
+            let _ = s.write_all(format!("GET {}f/0 HTTP/1.1\r\n\r\n", chemin_de(&srv.url)).as_bytes());
+            let mut v = Vec::new();
+            let _ = s.read_to_end(&mut v);
+            !v.starts_with(b"HTTP/1.1 200")
+        });
+        assert!(refuse.unwrap_or(true) && srv.en_cours());
+        let film = std::fs::read(&items[0]).unwrap();
+        let (_, corps, entier) = finir(a);
+        assert!(entier && corps == film, "fichier coupé à {} sur {}", corps.len(), film.len());
+        let (tete, zip, entier) = finir(b);
+        assert!(entier && tete.contains("Transfer-Encoding: chunked"), "zip coupé à {}", zip.len());
+        let mut lu = Vec::new();
+        zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap().by_name("Film/film.mkv").unwrap().read_to_end(&mut lu).unwrap();
+        assert!(lu == film);
+        let mut dits: Vec<Evt> = (0..2).map(|_| srv.evts.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+        dits.sort_by_key(|e| format!("{e:?}"));
+        assert_eq!(dits, [Evt::Envoye("Film.zip".into()), Evt::Envoye("film.mkv".into())]);
+        assert!(!srv.en_cours());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Réception commencée avant l'expiration : gardée aussi.
+    #[test]
+    fn telephone_expire_sans_couper_une_reception() {
+        let d = dossier("expire-recu");
+        let srv = demarrer_pour(Mode::Reception(d.clone()), Ipv4Addr::LOCALHOST, None, Duration::from_millis(900)).unwrap();
+        let mut s = TcpStream::connect(srv.url.trim_start_matches("http://").split('/').next().unwrap()).unwrap();
+        s.write_all(format!("POST {}r?n=photo.jpg HTTP/1.1\r\nContent-Length: 6\r\n\r\nabc", chemin_de(&srv.url)).as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(srv.en_cours());
+        s.write_all(b"def").unwrap();
+        assert_eq!(srv.evts.recv_timeout(Duration::from_secs(5)).unwrap(), Evt::Recu(d.join("photo.jpg")));
+        assert_eq!(std::fs::read(d.join("photo.jpg")).unwrap(), b"abcdef");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// « Arrêter » coupe tout de suite, et le navigateur le voit : ni la longueur annoncée, ni le
+    /// morceau de fin.
+    #[test]
+    fn telephone_arreter_coupe_et_se_voit() {
+        let (d, items) = gros("arreter");
+        let srv = demarrer(Mode::Envoi(items), Ipv4Addr::LOCALHOST, None).unwrap();
+        let (a, b) = (commencer(&srv.url, 0), commencer(&srv.url, 1));
+        let (evts, transferts) = (srv.evts.clone(), srv.transferts.clone());
+        drop(srv);
+        for (quoi, t) in [("fichier", a), ("zip", b)] {
+            let (_, corps, entier) = finir(t);
+            assert!(!entier && corps.len() < 60 << 20, "{quoi} : coupé, et ça se voit");
+        }
+        assert!(evts.iter().all(|e| matches!(e, Evt::Erreur(_))));
+        assert_eq!(transferts.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Vieux client (HTTP/1.0) : le zip part tel quel.
+    #[test]
+    fn telephone_zip_sans_morceaux_pour_http_1_0() {
+        let d = dossier("http10");
+        std::fs::create_dir_all(d.join("Doc")).unwrap();
+        std::fs::write(d.join("Doc").join("a.txt"), b"bonjour").unwrap();
+        let srv = demarrer(Mode::Envoi(vec![d.join("Doc")]), Ipv4Addr::LOCALHOST, None).unwrap();
+        let mut s = TcpStream::connect(srv.url.trim_start_matches("http://").split('/').next().unwrap()).unwrap();
+        s.write_all(format!("GET {}f/0 HTTP/1.0\r\n\r\n", chemin_de(&srv.url)).as_bytes()).unwrap();
+        let (tete, zip, _) = finir((s, vec![]));
+        assert!(!tete.contains("chunked"));
+        assert_eq!(zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// `CAPTURE_DIR=… cargo test capture_telephone_expire -- --ignored`
+    #[test]
+    #[ignore]
+    fn capture_telephone_expire() {
+        let sortie = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+        let (d, items) = gros("capture");
+        for sombre in [false, true] {
+            let mut s = crate::app::Settings { tabs: vec![d.join("Film")], dark: Some(sombre), global_index: false, quick_custom: Some(vec![]), ..Default::default() };
+            s.apparence.fond = Some(socle::theme::fond::Fond { source: socle::theme::fond::Source::Uni, ..Default::default() });
+            let mut t = None;
+            let vu = std::cell::Cell::new(0);
+            crate::tests::capture_png(&sortie.join(format!("Files-telephone-expire-{}.png", if sombre { "sombre" } else { "clair" })), s, 1000, 640, |app, n| {
+                vu.set(n);
+                if n == 3 {
+                    app.telephone_ouvrir(Mode::Envoi(items.clone()));
+                    let w = app.telephone.as_mut().unwrap();
+                    t = Some(commencer(&w.url_mut().unwrap().clone(), 0));
+                    w.expirer();
+                }
+            }, |app| !app.tab().loading && vu.get() > 30);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Lien expiré : « Nouveau lien » n'est proposé qu'une fois le transfert fini.
+    #[test]
+    fn telephone_nouveau_lien_apres_le_transfert() {
+        let (d, items) = gros("nouveau");
+        let mut e = crate::tests_synchro::Ecran::neuf(&d);
+        e.app.telephone_ouvrir(Mode::Envoi(items));
+        let url = e.app.telephone.as_mut().unwrap().url_mut().unwrap().clone();
+        let t = commencer(&url, 0);
+        e.app.telephone.as_mut().unwrap().expirer();
+        assert!(e.voit("Lien expiré") && e.voit("Transfert en cours") && !e.voit("Nouveau lien"));
+        assert!(finir(t).2, "la fenêtre ne l'a pas coupé");
+        let t0 = Instant::now();
+        while !e.voit("Nouveau lien") {
+            assert!(t0.elapsed().as_secs() < 10);
+        }
+        assert!(e.voit("film.mkv envoyé") && !e.voit("Transfert en cours"));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     fn chemin_de(url: &str) -> String {
