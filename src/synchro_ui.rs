@@ -53,6 +53,8 @@ pub struct SyncState {
     /// Demandes déjà vues, par appareil et dossier (vide : l'appareil lui-même) : cachées pour cette
     /// session, ou jusqu'à un instant donné (acceptée : si elle est encore là ensuite, c'est un échec).
     pub dismissed: std::collections::HashMap<Demande, Option<Instant>>,
+    /// Demande à l'écran, et depuis quand.
+    pub montree: Option<(Demande, Instant)>,
     /// Emplacement choisi pour le dossier proposé affiché.
     pub place: Option<Place>,
     /// État précédent de chaque dossier (pour chercher les conflits à la fin d'une synchro).
@@ -61,6 +63,10 @@ pub struct SyncState {
 
 /// Une demande : (appareil, dossier).
 pub type Demande = (String, String);
+
+/// Une demande qui vient d'apparaître n'entend pas encore les clics : le second d'un double-clic sur
+/// la précédente ne répond pas à sa place.
+const LIRE: Duration = Duration::from_millis(400);
 
 /// Où poser un dossier proposé.
 pub struct Place {
@@ -484,8 +490,20 @@ impl App {
         let hub_ctx = self.ctx.clone();
         let snap = self.sync.snap.clone().unwrap_or_default();
         // Une demande passe devant une invitation laissée ouverte (elle revient après).
-        if matches!(self.sync.win, None | Some(SyncWin::Invite { .. })) && (self.draw_sync_request(&ctx, &snap) || self.draw_sync_offer(&ctx, &snap)) {
-            return;
+        if matches!(self.sync.win, None | Some(SyncWin::Invite { .. })) {
+            let demande = self.sync_a_montrer(&snap);
+            if self.sync.montree.as_ref().map(|m| &m.0) != demande.as_ref() {
+                self.sync.place = None;
+                self.sync.montree = demande.clone().map(|d| (d, Instant::now()));
+            }
+            if let Some((appareil, dossier)) = demande {
+                if let Some(o) = snap.offers.iter().find(|o| o.device == appareil && o.folder == dossier) {
+                    self.draw_sync_offer(&ctx, &snap, o);
+                } else if let Some(r) = snap.pending.iter().find(|r| r.id == appareil) {
+                    self.draw_sync_request(&ctx, r);
+                }
+                return;
+            }
         }
         let win = |title: &str| egui::Window::new(title.to_string()).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0));
         match &mut self.sync.win {
@@ -621,7 +639,9 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(texte_offre(&snap, o)).color(p.live));
                             if ui.button(tr!("Répondre")).clicked() {
-                                self.sync.dismissed.remove(&(o.device.clone(), o.folder.clone()));
+                                let d = (o.device.clone(), o.folder.clone());
+                                self.sync.dismissed.remove(&d);
+                                self.sync.montree = Some((d, Instant::now()));
                                 close = true;
                             }
                         });
@@ -867,18 +887,25 @@ impl App {
         }
     }
 
-    /// Demande déjà vue ?
-    fn sync_vue(&self, device: &str, folder: &str) -> bool {
-        let d = self.sync.dismissed.get(&(device.to_string(), folder.to_string()));
-        d.is_some_and(|t| t.is_none_or(|t| t > Instant::now()))
+    /// Demande à afficher : un PC inconnu (seulement tant qu'une invitation est valable), puis les
+    /// dossiers. Celle déjà à l'écran y reste jusqu'à la réponse : une autre qui arrive ne prend pas
+    /// sa place sous la souris.
+    fn sync_a_montrer(&self, snap: &synchro::Snapshot) -> Option<Demande> {
+        let inconnus = snap.pending.iter().filter(|_| !self.s.sync_invites.is_empty()).map(|r| (r.id.clone(), String::new()));
+        let vue = |d: &Demande| self.sync.dismissed.get(d).is_some_and(|t| t.is_none_or(|t| t > Instant::now()));
+        let l: Vec<Demande> = inconnus.chain(snap.offers.iter().map(|o| (o.device.clone(), o.folder.clone()))).filter(|d| !vue(d)).collect();
+        let reste = self.sync.montree.as_ref().map(|m| &m.0).filter(|d| l.contains(d)).cloned();
+        reste.or_else(|| l.into_iter().next())
     }
 
-    /// Un PC inconnu a utilisé une invitation encore valable : on demande d'accepter. Vrai : affichée.
-    fn draw_sync_request(&mut self, ctx: &egui::Context, snap: &synchro::Snapshot) -> bool {
-        if self.s.sync_invites.is_empty() {
-            return false;
-        }
-        let Some(req) = snap.pending.iter().find(|r| !self.sync_vue(&r.id, "")).cloned() else { return false };
+    /// La demande à l'écran a-t-elle pu être lue ?
+    fn sync_lue(&self) -> bool {
+        self.sync.montree.as_ref().is_some_and(|m| m.1.elapsed() >= LIRE)
+    }
+
+    /// Un PC inconnu a utilisé une invitation encore valable : on demande d'accepter.
+    fn draw_sync_request(&mut self, ctx: &egui::Context, req: &synchro::Pending) {
+        let lue = self.sync_lue();
         let p = self.pal;
         let invites = self.s.sync_invites.clone();
         let name = if req.name.is_empty() { req.id.chars().take(7).collect() } else { req.name.clone() };
@@ -890,7 +917,7 @@ impl App {
             ui.label(RichText::new(tr!("Accepte seulement si tu l’as invité")).size(12.0).color(p.muted));
             ui.add_space(6.0);
             for inv in &invites {
-                if ui.add(egui::Button::new(RichText::new(tr!("Accepter et partager « {nom} »", nom = inv.label)).color(p.on_accent).strong()).fill(p.accent)).clicked() {
+                if ui.add(egui::Button::new(RichText::new(tr!("Accepter et partager « {nom} »", nom = inv.label)).color(p.on_accent).strong()).fill(p.accent)).clicked() && lue {
                     if let Some(hub) = &self.sync.hub {
                         let (fid, id, n, l) = (inv.folder.clone(), req.id.clone(), name.clone(), inv.label.clone());
                         hub.run(&self.ctx, move |api| synchro::share(api, &fid, &id, &n).map(|_| tr!("{appareil} a maintenant accès à « {nom} »", appareil = n, nom = l)));
@@ -901,7 +928,7 @@ impl App {
                 }
             }
             ui.horizontal(|ui| {
-                if ui.button(RichText::new(tr!("Refuser")).color(p.del)).clicked() {
+                if ui.button(RichText::new(tr!("Refuser")).color(p.del)).clicked() && lue {
                     if let Some(hub) = &self.sync.hub {
                         let id = req.id.clone();
                         hub.run(&self.ctx, move |api| synchro::refuse(api, &id).map(|_| tr!("Demande refusée").into()));
@@ -913,24 +940,18 @@ impl App {
                 }
             });
         });
-        if done {
-            self.sync.dismissed.insert((req.id, String::new()), None);
+        if done && lue {
+            self.sync.dismissed.insert((req.id.clone(), String::new()), None);
         }
-        true
     }
 
-    /// Un PC déjà relié veut rejoindre un dossier d'ici, ou en propose un : toujours demander, une
-    /// demande à la fois. Vrai : affichée.
-    fn draw_sync_offer(&mut self, ctx: &egui::Context, snap: &synchro::Snapshot) -> bool {
-        let Some(o) = snap.offers.iter().find(|o| !self.sync_vue(&o.device, &o.folder)).cloned() else {
-            self.sync.place = None;
-            return false;
-        };
-        let p = self.pal;
+    /// Un PC déjà relié veut rejoindre un dossier d'ici, ou en propose un : toujours demander.
+    fn draw_sync_offer(&mut self, ctx: &egui::Context, snap: &synchro::Snapshot, o: &synchro::Offer) {
+        let (p, lue) = (self.pal, self.sync_lue());
         let demande = (o.device.clone(), o.folder.clone());
         let ici = snap.folders.iter().find(|f| f.id == o.folder);
         if ici.is_none() && self.sync.place.as_ref().is_none_or(|l| l.demande != demande) {
-            let chemin = self.sync_emplacement(&nom_offre(&o), snap).to_string_lossy().into_owned();
+            let chemin = self.sync_emplacement(&nom_offre(o), snap).to_string_lossy().into_owned();
             let (avis, refus) = avis_place(&chemin, snap);
             self.sync.place = Some(Place { demande: demande.clone(), chemin, avis, refus });
         }
@@ -939,7 +960,7 @@ impl App {
         egui::Window::new(if ici.is_some() { tr!("Demande d’accès") } else { tr!("Dossier proposé") }).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             let large = (ctx.content_rect().width() - 40.0).min(420.0);
             ui.set_max_width(large);
-            ui.label(texte_offre(snap, &o));
+            ui.label(texte_offre(snap, o));
             let mut pret = true;
             if let Some(l) = self.sync.place.as_mut().filter(|_| ici.is_none()) {
                 ui.label(tr!("Emplacement"));
@@ -953,7 +974,7 @@ impl App {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(pret, egui::Button::new(RichText::new(tr!("Accepter")).color(p.on_accent).strong()).fill(p.accent)).clicked() {
+                if ui.add_enabled(pret, egui::Button::new(RichText::new(tr!("Accepter")).color(p.on_accent).strong()).fill(p.accent)).clicked() && lue {
                     if let Some(hub) = &self.sync.hub {
                         let (o, qui) = (o.clone(), snap.device_name(&o.device));
                         if let Some(f) = ici {
@@ -975,7 +996,7 @@ impl App {
                     vue = Some(Some(Instant::now() + Duration::from_secs(8)));
                     ctx.request_repaint_after(Duration::from_secs(8));
                 }
-                if ui.button(RichText::new(tr!("Refuser")).color(p.del)).clicked() {
+                if ui.button(RichText::new(tr!("Refuser")).color(p.del)).clicked() && lue {
                     if let Some(hub) = &self.sync.hub {
                         let (d, f) = demande.clone();
                         hub.run(&self.ctx, move |api| synchro::refuse_folder(api, &f, &d).map(|_| tr!("Demande refusée").into()));
@@ -990,10 +1011,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             vue = vue.or(Some(None));
         }
-        if let Some(v) = vue {
+        if let Some(v) = vue.filter(|_| lue) {
             self.sync.dismissed.insert(demande, v);
         }
-        true
     }
 
     /// Emplacement proposé : dans le dossier affiché, jamais à l'intérieur d'un dossier déjà synchronisé.

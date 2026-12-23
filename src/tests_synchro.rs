@@ -68,6 +68,18 @@ impl Ecran {
 
     fn clic(&mut self, t: &str) {
         self.textes();
+        std::thread::sleep(Duration::from_millis(450)); // (une demande neuve n'entend pas encore les clics)
+        self.clic_vite(t);
+    }
+
+    /// Clic juste après l'apparition de la demande.
+    fn clic_trop_tot(&mut self, t: &str) {
+        self.app.sync.montree.as_mut().unwrap().1 = Instant::now() + Duration::from_secs(9);
+        self.clic_vite(t);
+        self.app.sync.montree.as_mut().unwrap().1 = Instant::now();
+    }
+
+    fn clic_vite(&mut self, t: &str) {
         let v = self.image(vec![]);
         let pos = v.iter().find(|x| x.0 == t).unwrap_or_else(|| panic!("« {t} » absent : {:?}", v.iter().map(|x| &x.0).collect::<Vec<_>>())).1.center();
         let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -75,6 +87,22 @@ impl Ecran {
         self.image(vec![b(true)]);
         self.image(vec![b(false)]);
         self.image(vec![egui::Event::PointerGone]);
+    }
+
+    /// Laisse l'appli tourner jusqu'à `fini` ; en cas d'échec, dit ce qu'elle a affiché.
+    fn jusqu_a(&mut self, quoi: &str, fini: impl Fn() -> bool) {
+        let (t0, mut dits) = (Instant::now(), Vec::new());
+        while !fini() {
+            self.image(vec![]);
+            if let Some((m, _, err)) = &self.app.toast {
+                let m = format!("{:.1} s {}{m}", t0.elapsed().as_secs_f32(), if *err { "ERREUR " } else { "" });
+                if dits.last().is_none_or(|d: &String| d.split_once(" s ").unwrap().1 != m.split_once(" s ").unwrap().1) {
+                    dits.push(m);
+                }
+            }
+            assert!(t0.elapsed().as_secs() < 90, "délai dépassé : {quoi} ; affiché : {dits:?} ; demandes : {:?}", self.app.sync.snap.as_ref().map(|s| &s.offers));
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Attend un texte à l'écran, et le rend en entier.
@@ -123,6 +151,10 @@ fn synchro_lire_les_demandes_de_dossier() {
     assert!(a_accepte("valid", &db, "D2") && a_accepte("unknown", &db, "D1") && a_accepte("", &db, "D1"));
     assert!(!a_accepte("notSharing", &db, "D1") && !a_accepte("unknown", &db, "D2") && !a_accepte("", &db, "D2"));
     assert!(a_accepte("", &serde_json::Value::Null, "D1"), "état illisible : on n'invente pas d'attente");
+    // écriture de config.xml refusée par Windows : à refaire, elle seule
+    let e = r"Syncthing a refusé (500) : rename \\?\C:\s\home\.syncthing.tmp.44 \\?\C:\s\home\config.xml: Access is denied.";
+    assert!(config_pas_enregistree("/rest/config/folders/x", e) && !config_pas_enregistree("/rest/db/scan", e));
+    assert!(!config_pas_enregistree("/rest/config/folders/x", "Syncthing a refusé (404) : No folder with given ID"));
 }
 
 /// Une demande à la fois, sans invitation ouverte ; « Plus tard » se rattrape dans « Appareils et accès ».
@@ -139,13 +171,15 @@ fn synchro_demandes_l_une_apres_l_autre() {
     assert!(e.voit(&d.join("Musique").display().to_string()), "emplacement proposé");
     e.clic("Plus tard");
     assert!(!e.voit("veut rejoindre") && !e.voit("partage «"));
-    // rattrapage
+    // rattrapage : celle qu'on choisit, même si une autre est à montrer
     e.app.sync.win = Some(SyncWin::Devices { folder: "photos".into(), add: String::new() });
     assert!(e.voit(rejoindre) && e.voit(partage));
+    e.app.sync.dismissed.remove(&(LINA.to_string(), "musique".to_string()));
     e.clic("Répondre");
     assert!(e.app.sync.win.is_none() && e.voit(rejoindre) && e.voit("Refuser"));
     // acceptée mais toujours là (échec) : elle revient
     e.clic("Accepter");
+    e.clic("Plus tard"); // (l'autre)
     assert!(!e.voit("veut rejoindre"));
     let cle = (LINA.to_string(), "vacances".to_string());
     let t = e.app.sync.dismissed[&cle].expect("cachée un moment seulement");
@@ -154,6 +188,35 @@ fn synchro_demandes_l_une_apres_l_autre() {
     assert!(e.voit(rejoindre));
     e.clic("Refuser");
     assert!(!e.voit("veut rejoindre"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Une demande qui arrive ne prend pas la place de celle qu'on lit, et un double-clic ne répond
+/// qu'à une seule.
+#[test]
+fn synchro_demande_stable_sous_la_souris() {
+    let d = tmpdir("stable");
+    let mut e = Ecran::neuf(&d);
+    let deux = vec![offre("musique", "Musique"), offre("vacances", "Vacances")];
+    e.app.sync.snap = Some(Snapshot { offers: deux[1..].to_vec(), ..etat(&d) });
+    assert!(e.voit("veut rejoindre « Vacances »"));
+    e.app.sync.snap.as_mut().unwrap().offers = deux;
+    assert!(e.voit("veut rejoindre « Vacances »") && !e.voit("partage «"), "l'autre attend son tour");
+    e.app.s.sync_invites.push(OpenInvite { folder: "photos".into(), label: "Photos".into(), expires: now() + 600 });
+    e.app.sync.snap.as_mut().unwrap().pending = vec![Pending { id: "INCONNU".into(), name: "PC-Inconnu".into() }];
+    assert!(e.voit("veut rejoindre « Vacances »") && !e.voit("PC-Inconnu"));
+    e.clic("Accepter");
+    assert!(e.voit("PC-Inconnu"));
+    e.clic_trop_tot("Refuser");
+    e.clic_trop_tot("Plus tard");
+    assert_eq!(e.app.sync.dismissed.len(), 1, "le second clic est arrivé trop tôt pour être une réponse");
+    e.clic("Plus tard");
+    assert!(e.voit("partage « Musique »"));
+    e.clic_trop_tot("Accepter");
+    assert!(e.voit("partage « Musique »") && e.app.sync.dismissed.len() == 2);
+    // elle disparaît d'elle-même (retirée par l'autre) : plus rien
+    e.app.sync.snap.as_mut().unwrap().offers.clear();
+    assert!(!e.voit("partage «") && e.app.sync.montree.is_none());
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -262,7 +325,7 @@ pub fn entre_pc_relies(a: &Api, b: &Api, (da, pa): (&Path, u16), (db, pb): (&Pat
         std::thread::sleep(Duration::from_secs(2));
         assert!(!root.join(format!("{n}-chez-b")).join("commun.txt").exists(), "rien sans accord");
         ea.clic("Accepter");
-        attendre(&format!("fichier de « {n} » chez B"), &|| std::fs::read_to_string(root.join(format!("{n}-chez-b")).join("commun.txt")).ok() == Some(format!("{n} de A")));
+        ea.jusqu_a(&format!("fichier de « {n} » chez B"), || std::fs::read_to_string(root.join(format!("{n}-chez-b")).join("commun.txt")).ok() == Some(format!("{n} de A")));
         faits.push(n);
         println!("dossier « {n} » accepté et arrivé ({} sur 2)", tour + 1);
     }
@@ -282,7 +345,7 @@ pub fn entre_pc_relies(a: &Api, b: &Api, (da, pa): (&Path, u16), (db, pb): (&Pat
     assert!(eb.voit("Dossier déjà présent"));
     ea.attendre("En attente de B");
     eb.clic("Accepter");
-    attendre("fichier de B chez A", &|| root.join("quatre").join("seulement-b.txt").exists());
+    eb.jusqu_a("fichier de B chez A", || root.join("quatre").join("seulement-b.txt").exists());
     let contenus = || -> Vec<String> { std::fs::read_dir(&chez_b).unwrap().flatten().filter_map(|f| std::fs::read_to_string(f.path()).ok()).collect() };
     attendre("les deux versions gardées chez B", &|| ["quatre de A", "quatre de B"].iter().all(|v| contenus().iter().any(|c| c == v)));
     // Refus : rien n'est créé.

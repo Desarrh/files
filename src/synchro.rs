@@ -249,7 +249,7 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
     Some(&s[i..i + j])
 }
 
-/// Port et clé de l'API, lus dans le `config.xml` (relu à chaque fois : Syncthing peut le réécrire).
+/// Port et clé de l'API, lus dans le `config.xml`.
 pub fn api_from_config(xml: &str) -> Option<Api> {
     let gui = &xml[xml.find("<gui ")?..];
     let gui = &gui[..gui.find("</gui>")?];
@@ -284,9 +284,26 @@ pub fn parse_response(buf: &[u8]) -> Result<(u16, &[u8]), String> {
     Ok((code, &buf[end + 4..]))
 }
 
+/// Réglage refusé parce que `config.xml` n'a pas pu être remplacé ?
+pub fn config_pas_enregistree(path: &str, erreur: &str) -> bool {
+    path.starts_with("/rest/config") && erreur.contains("config.xml: ")
+}
+
 impl Api {
     /// Appel bloquant (127.0.0.1 seulement). Corps vide → `Value::Null`.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
+        // Windows refuse à Syncthing de remplacer son `config.xml` si quelqu'un le lit à cet instant
+        // (nous, un antivirus) : le changement est pris mais pas enregistré. Même demande, à refaire.
+        for essai in 1..5 {
+            match self.call_une_fois(method, path, body, timeout) {
+                Err(e) if config_pas_enregistree(path, &e) => std::thread::sleep(Duration::from_millis(100 * essai)),
+                r => return r,
+            }
+        }
+        self.call_une_fois(method, path, body, timeout)
+    }
+
+    fn call_une_fois(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(|_| tr!("Syncthing ne répond pas").to_string())?;
         let _ = s.set_read_timeout(Some(timeout));
@@ -1431,10 +1448,13 @@ fn watch(dir: &Path, net: Net, tx: &Sender<Msg>, stop: &AtomicBool, ctx: &egui::
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
-            Err(_) => std::thread::sleep(Duration::from_secs(2)),
-        }
-        if let Some(a) = api_in(&home_in(dir)) {
-            api = a;
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(2));
+                // (port ou clé changés ? relu seulement ici : le lire gêne Syncthing quand il l'écrit)
+                if let Some(a) = api_in(&home_in(dir)) {
+                    api = a;
+                }
+            }
         }
     }
 }
