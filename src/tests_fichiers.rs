@@ -183,7 +183,8 @@ fn gros_fichier_partiel_jusqu_au_bout() {
     let f = a.ecrire("film.bin", &vec![7u8; 200 << 20]);
     let mut vus = 0;
     let fin = faire_en(Op::Copy { srcs: vec![f], dst: b.0.clone() }, |ops, v| if v.octets > 0 && v.octets < v.octets_total {
-        assert!(!b.join("film.bin").exists(), "nom final avant la fin");
+        // (message lu en retard : la copie peut être finie, et alors entière)
+        assert!(std::fs::read(b.join("film.bin")).map_or(true, |c| c.len() == 200 << 20 && c.iter().all(|&o| o == 7)), "nom final avant la fin");
         vus += 1;
         ops.cancel.store(true, SeqCst);
     });
