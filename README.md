@@ -2,9 +2,9 @@
 
 <h1 align="center">Files</h1>
 
-<p align="center">Formerly Explorateur (anciennement Explorateur).</p>
+<p align="center">Formerly Explorateur.</p>
 
-<p align="center"><a href="https://github.com/Desarrh/files/releases/latest/download/Files.exe"><b>⬇ Télécharger Files.exe / Download</b></a></p>
+<p align="center"><a href="https://github.com/Desarrh/files/releases/latest/download/Files.exe"><b>⬇ Download Files.exe</b></a></p>
 
 <p align="center">Part of <a href="https://github.com/Desarrh/copper">Copper</a>, a set of small Windows apps · <a href="https://github.com/Desarrh/copper/blob/main/docs/explorateur.md">Files page with screenshots</a></p>
 
@@ -103,7 +103,7 @@ All numbers measured on the author's machine (Windows 11, NVMe SSD, 5120×1440 d
 - Address bar autocomplete (sub-folders and frequent folders); command palette <kbd>Ctrl</kbd>+<kbd>K</kbd> with every action
 - **Recent files everywhere**: a *Recent* tab listing the 300 files modified last on all your fixed drives
   (exports, captures, downloads), live. Skips AppData, ProgramData, Program Files, Steam libraries, temp, hidden
-  and build folders, and `.log` / `.tmp` / `.part` files. Only there while "Recherche dans tous les disques" is on.
+  and build folders, and `.log` / `.tmp` / `.part` files. Only there while the all-drives search is on.
 - **Disk-space map** (<kbd>Ctrl</kbd>+<kbd>3</kbd>), WizTree-style: the folder as nested rectangles sized by what they take,
   colored by type; click to dive in, right-click to open, show or send to the recycle bin
 - **Color labels**: right-click → *Color* to tint a file or folder (8 colors readable in both themes); the icon takes it too, Windows icons included; the color
