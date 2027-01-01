@@ -1247,7 +1247,7 @@ fn capture_places() {
 #[test]
 fn synchro_invitation_aller_retour() {
     use crate::synchro::{Invite, now};
-    let i = Invite { d: "AAAAAAA-BBBBBBB".into(), n: "PC de Cesar".into(), f: "abcde-fghij".into(), l: "Données é".into(), e: now() + 3600, i: vec![] };
+    let i = Invite { d: "AAAAAAA-BBBBBBB".into(), n: "PC de Test".into(), f: "abcde-fghij".into(), l: "Données é".into(), e: now() + 3600, i: vec![] };
     let code = i.encode();
     assert!(code.starts_with("EXPLO1-"));
     assert_eq!(Invite::decode(&code).unwrap(), i);
@@ -1499,7 +1499,7 @@ fn capture_synchro() {
                     let busy = ["audit-region.sqlite".to_string()].into_iter().collect();
                     app.sync.snap = Some(Snapshot {
                         my_id: "AAAAAAA".into(),
-                        my_name: "PC-Cesar".into(),
+                        my_name: "PC-Test".into(),
                         devices: vec![Device { id: "BOBBBBB-X".into(), name: "PC-Bob".into(), connected: true }],
                         folders: vec![Folder {
                             id: "f".into(),

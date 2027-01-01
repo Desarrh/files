@@ -1,6 +1,6 @@
 # Envoi de fichiers par lien (façon SwissTransfer) et synchro sur téléphone : note de faisabilité
 
-Demande de Cesar (6 décembre 2026) : clic droit, « Envoyer par lien ». Le destinataire récupère le fichier avec
+Demande (6 décembre 2026) : clic droit, « Envoyer par lien ». Le destinataire récupère le fichier avec
 un simple navigateur, tant que le PC est allumé. Et : que coûterait la synchro sur téléphone ?
 
 ## Envoi par lien
@@ -20,7 +20,7 @@ Comment le lien est joignable depuis Internet :
 
 | | Tunnel Cloudflare rapide | Tailscale Funnel | Réseau local seulement | Ouvrir un port de la box |
 |---|---|---|---|---|
-| Compte à créer | non | oui (Cesar) | non | non |
+| Compte à créer | non | oui | non | non |
 | Installation | `cloudflared.exe` téléchargé à la demande (55,6 Mo, v2026.12.0, SHA-256 vérifié) | client Tailscale | rien | rien |
 | Pare-feu Windows | **aucune demande** (serveur sur 127.0.0.1, connexions sortantes seulement) | aucune | une demande d'autorisation, la 1re fois | une demande |
 | Réglage de la box | aucun | aucun | aucun | redirection de port (fragile, exposé) |

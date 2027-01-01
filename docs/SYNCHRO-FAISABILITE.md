@@ -1,11 +1,11 @@
 # Synchro de dossiers entre PC : note de faisabilité
 
-Le besoin : garder des dossiers à jour entre plusieurs PC (Cesar, son cofondateur, un NAS toujours
+Le besoin : garder des dossiers à jour entre plusieurs PC (le sien, celui d’un proche, un NAS toujours
 allumé), avec des versions précédentes et des conflits jamais écrasés. On doit pouvoir ajouter
 n'importe quel dossier et inviter n'importe qui par un code. Usage : les bases de données des
 audits Optiskan, qui peuvent être grosses et sont confidentielles.
 
-Contrainte de Cesar (réponse du 3 décembre 2026) : **tout doit être automatique**. Rien à
+Contrainte (réponse du 3 décembre 2026) : **tout doit être automatique**. Rien à
 réactiver ni à mettre à jour à la main, sur aucun appareil. C'était son reproche à son Syncthing
 actuel. Le code open source est accepté s'il est caché sous notre interface.
 
@@ -24,7 +24,7 @@ actuel. Le code open source est accepté s'il est caché sous notre interface.
 
 Réinventer la synchro, et surtout la gestion des conflits, est la façon la plus sûre de perdre un
 jour une base d'audit. Syncthing fait exactement ce qu'il faut et il est open source (MPL 2.0).
-Ce que Cesar n'aimait pas, c'était de devoir le relancer à la main. L'explorateur règle ça :
+Ce qui gênait, c'était de devoir le relancer à la main. L'explorateur règle ça :
 
 - **Activation en un clic** : menu ⋯, puis « Synchro de dossiers entre PC ». Syncthing est
   téléchargé depuis les releases GitHub officielles (adresse `github.com/syncthing/` seulement,
@@ -42,7 +42,7 @@ Ce que Cesar n'aimait pas, c'était de devoir le relancer à la main. L'explorat
   en panne), l'explorateur marche normalement. La barre latérale affiche « Arrêtée » et tout le
   reste fonctionne.
 
-Réglages par dossier : versions **échelonnées sur 1 an** (choix de Cesar : une version toutes les
+Réglages par dossier : versions **échelonnées sur 1 an** (choix : une version toutes les
 30 s la 1re heure, une par heure le 1er jour, une par jour le 1er mois, une par semaine ensuite),
 conflits **jamais supprimés** (`maxConflicts = -1`).
 
@@ -101,7 +101,7 @@ deux côtés en même temps, et des conflits entre la synchro et `git pull`. La 
 ## Limites et suite
 
 - Le téléphone n'est pas couvert. L'appli Android de Syncthing a été arrêtée en 2024, d'où les
-  relances manuelles qui gênaient Cesar.
+  relances manuelles gênantes.
 - Au premier lancement réel, Windows demandera une fois d'autoriser `syncthing.exe` sur le réseau.
   Il faut accepter « Réseaux privés ».
 - Sur le NAS : régler une fois, dans le Syncthing du NAS, les PC de l'équipe en « Accepter
